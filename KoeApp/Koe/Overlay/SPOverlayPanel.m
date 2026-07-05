@@ -50,6 +50,7 @@ static const CGFloat kEntranceShadowOpacity = 0.17;
 static const CGFloat kEntranceShadowRadius = 8.0;
 static const NSTimeInterval kRippleDuration = 0.42;
 static const NSTimeInterval kTextCrossfadeDuration = 0.25;
+static const NSTimeInterval kVisibilityWatchdogDelay = 0.6;
 
 // Diff animation
 static const NSTimeInterval kDiffHighlightDuration = 0.8;  // How long to show diff highlights
@@ -875,6 +876,7 @@ typedef NS_ENUM(NSInteger, SPOverlayMode) {
 @property (nonatomic, strong) NSTimer *diffAnimationTimer;
 @property (nonatomic, assign) NSInteger diffAnimationStep;
 @property (nonatomic, copy) NSString *diffFinalText;
+@property (nonatomic, assign) NSUInteger showGeneration;
 
 @end
 
@@ -1186,6 +1188,40 @@ typedef NS_ENUM(NSInteger, SPOverlayMode) {
     self.panel = panel;
 }
 
+/// A long-lived panel that stays hidden across many sleep/wake, Space, and
+/// display reconfiguration cycles can end up with stale window-server state:
+/// -orderFrontRegardless succeeds and frame/alphaValue read correctly, yet the
+/// window never composites on screen again until it is recreated.  The
+/// template button bar — rebuilt for every appearance — is immune, so the pill
+/// adopts the same lifecycle at cycle boundaries: when a new display cycle
+/// starts from the fully-hidden state, discard the panel and build a fresh
+/// window.  While the panel is actually on screen (including a fade-out being
+/// retargeted by a new session) the live window is kept, so in-session
+/// behavior is unchanged.
+///
+/// Must run before the content view is mutated for the new cycle — it
+/// replaces contentView.
+- (void)rebuildPanelIfHidden {
+    if (self.panel.isVisible) {
+        // Ordered in and mid-cycle (entrance ramp or fade-out being
+        // retargeted): the window is rendering, keep it.  Only a panel that
+        // is ordered in yet fully transparent while at rest — a lost hide
+        // completion — counts as hidden.
+        BOOL restingInvisible = self.panel.alphaValue <= 0.01 &&
+            ([self.currentState isEqualToString:@"idle"] ||
+             [self.currentState isEqualToString:@"completed"]);
+        if (!restingInvisible) return;
+    }
+
+    [self cancelDiffAnimation];
+    [self clearRecordingRippleIfNeeded];
+    [self hideTemplateButtons];
+    [self stopAnimation];
+
+    [self.panel orderOut:nil];
+    [self setupPanel];
+}
+
 - (void)setMainPanelInteractive:(BOOL)interactive {
     self.panel.ignoresMouseEvents = !interactive;
 }
@@ -1267,6 +1303,11 @@ typedef NS_ENUM(NSInteger, SPOverlayMode) {
     BOOL isPreviewState = [state hasSuffix:@"_preview"];
     if (self.isPreviewActive && !isPreviewState) {
         [self restoreConfiguredAppearanceIfNeeded];
+    }
+
+    BOOL willShowPanel = !([state isEqualToString:@"idle"] || [state isEqualToString:@"completed"]);
+    if (willShowPanel) {
+        [self rebuildPanelIfHidden];
     }
 
     // Cancel diff animation only when starting a new recording (not pasting/lingering)
@@ -1922,9 +1963,11 @@ static NSArray<SPDiffEntry *> *SPMergeReplacements(NSArray<SPDiffEntry *> *diff)
 #pragma mark - Show / Hide
 
 - (void)show {
+    self.showGeneration += 1;
     BOOL wasVisible = self.panel.isVisible && self.panel.alphaValue > 0.01;
     [self resetMotionPresentationState];
     [self.panel orderFrontRegardless];
+    [self scheduleVisibilityWatchdog];
 
     if (wasVisible || SPOverlayShouldReduceMotion()) {
         if (!wasVisible) {
@@ -1976,6 +2019,37 @@ static NSArray<SPDiffEntry *> *SPMergeReplacements(NSArray<SPDiffEntry *> *diff)
         self.panel.animator.alphaValue = 1.0;
     }];
     [self playRecordingRippleIfNeeded];
+}
+
+/// Belt-and-suspenders for the window-server staleness handled by
+/// -rebuildPanelIfHidden: every show path raises the panel's alpha through an
+/// async animator ramp, so if that ramp is ever lost the panel stays ordered
+/// in but fully transparent.  Well after the entrance animation should have
+/// finished, force the panel opaque if the ramp never completed, and log a
+/// non-visible occlusion state so this failure mode stays observable.
+- (void)scheduleVisibilityWatchdog {
+    NSUInteger generation = self.showGeneration;
+    NSPanel *panel = self.panel;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kVisibilityWatchdogDelay * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        // A newer show cycle (or a rebuild) owns the panel now.
+        if (strongSelf.showGeneration != generation || strongSelf.panel != panel) return;
+        if ([strongSelf.currentState isEqualToString:@"idle"] ||
+            [strongSelf.currentState isEqualToString:@"completed"]) return;
+        if (!panel.isVisible) return;
+
+        if (panel.alphaValue < 0.99) {
+            NSLog(@"[Koe] Overlay watchdog: alpha stuck at %.3f after show — forcing opaque", panel.alphaValue);
+            panel.alphaValue = 1.0;
+        }
+        if ((panel.occlusionState & NSWindowOcclusionStateVisible) == 0) {
+            NSLog(@"[Koe] Overlay watchdog: panel windowNumber=%ld ordered in but not composited (occlusionState=%lu)",
+                  (long)panel.windowNumber, (unsigned long)panel.occlusionState);
+        }
+    });
 }
 
 - (void)hide {
