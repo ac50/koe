@@ -33,6 +33,18 @@ typedef NS_ENUM(uint8_t, SPHotkeyMatchKind) {
 /// How the trigger hotkey should be matched.
 @property (nonatomic, assign) uint8_t targetMatchKind;
 
+/// Whether a cancel hotkey is configured (hotkey.cancel_key is not "none").
+@property (nonatomic, assign) BOOL cancelEnabled;
+
+/// Cancel hotkey key code (e.g. 53 = ESC).
+@property (nonatomic, assign) NSInteger cancelKeyCode;
+
+/// Cancel hotkey modifier flag; same semantics as targetModifierFlag.
+@property (nonatomic, assign) NSUInteger cancelModifierFlag;
+
+/// How the cancel hotkey should be matched (SPHotkeyMatchKind).
+@property (nonatomic, assign) uint8_t cancelMatchKind;
+
 - (instancetype)initWithDelegate:(id<SPHotkeyMonitorDelegate>)delegate;
 - (void)start;
 - (void)stop;
@@ -55,5 +67,12 @@ typedef NS_ENUM(uint8_t, SPHotkeyMatchKind) {
 /// The key event is NOT consumed — it always passes through to the target app.
 /// Used to dismiss the overlay when the user resumes typing after text insertion.
 @property (nonatomic, copy) void (^anyKeyDismissHandler)(void);
+
+/// Optional block called when the cancel hotkey is pressed. Arm it while a
+/// session is active and clear it when the session settles; when nil the
+/// cancel key passes through to the focused app untouched. For keyDown-kind
+/// cancel keys the triggering keyDown/keyUp pair is consumed when the event
+/// tap supports suppression.
+@property (nonatomic, copy) void (^cancelKeyHandler)(void);
 
 @end

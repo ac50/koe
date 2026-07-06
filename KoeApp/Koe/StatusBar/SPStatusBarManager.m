@@ -755,7 +755,8 @@ static NSString *displayNameForHotkeyValue(NSString *value) {
     self.currentState = state;
     [self stopAnimation];
 
-    if ([state isEqualToString:@"idle"] || [state isEqualToString:@"completed"]) {
+    if ([state isEqualToString:@"idle"] || [state isEqualToString:@"completed"] ||
+        [state isEqualToString:@"cancelled"]) {
         NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
         NSString *ver = info[@"CFBundleShortVersionString"] ?: @"?";
         NSString *bld = info[@"CFBundleVersion"] ?: @"?";

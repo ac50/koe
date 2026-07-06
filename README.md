@@ -354,6 +354,11 @@ hotkey:
   # or a normalized key combo such as "command+shift+49".
   trigger_key: "fn"
   trigger_mode: "hold"  # "hold" | "toggle"
+  # Cancel shortcut: aborts the current session without pasting. Only active
+  # while a session is running; the key behaves normally otherwise.
+  # Options: esc (default) | none (disable) | a named modifier key | a raw
+  # keycode | a key combo such as "command+53".
+  cancel_key: "esc"
 ```
 
 | Option | Key | Notes |
@@ -371,6 +376,11 @@ single trigger shortcut model:
 
 - `hold`: press-and-hold to record, release to stop
 - `toggle`: tap once to start, tap again to stop
+
+While a session is active (recording, recognizing, or correcting), pressing the
+cancel shortcut (`esc` by default) aborts it immediately — nothing is pasted.
+Set `cancel_key: "none"` to disable cancellation; a cancel key equal to the
+trigger key is treated as disabled.
 
 You can choose a named modifier key, a raw macOS keycode, or record a custom
 shortcut combination directly in the Controls pane. Recorded combinations are

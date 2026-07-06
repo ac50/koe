@@ -26,6 +26,7 @@ typedef NS_ENUM(NSInteger, SPHotkeyState) {
 @property (nonatomic, assign, readwrite) BOOL canConsumeGlobalKeyEvents;
 @property (nonatomic, strong) NSMutableSet<NSNumber *> *suppressedNumberKeyCodes;
 @property (nonatomic, strong) NSMutableSet<NSNumber *> *suppressedHotkeyKeyCodes;
+@property (nonatomic, strong) NSMutableSet<NSNumber *> *suppressedCancelKeyCodes;
 @property (nonatomic, strong) dispatch_block_t pendingModifierReleaseBlock;
 
 - (void)handleFlagsChangedEvent:(CGEventRef)event;
@@ -36,6 +37,9 @@ typedef NS_ENUM(NSInteger, SPHotkeyState) {
 - (BOOL)isRecordingState;
 - (BOOL)handleNumberKeyWithKeyCode:(NSInteger)keyCode;
 - (BOOL)consumeSuppressedNumberKeyForKeyCode:(NSInteger)keyCode isKeyUp:(BOOL)isKeyUp;
+- (BOOL)handleCancelKeyDownWithKeyCode:(NSInteger)keyCode flags:(NSUInteger)flags;
+- (void)handleCancelFlagsChangedWithKeyCode:(NSInteger)keyCode flags:(NSUInteger)flags;
+- (BOOL)consumeSuppressedCancelKeyForKeyCode:(NSInteger)keyCode isKeyUp:(BOOL)isKeyUp;
 - (NSUInteger)currentModifierFlags;
 - (void)cancelPendingModifierRelease;
 - (void)scheduleModifierRelease;
@@ -99,6 +103,10 @@ static CGEventRef hotkeyEventCallback(CGEventTapProxy proxy,
             return monitor.canConsumeGlobalKeyEvents ? NULL : event;
         }
 
+        if ([monitor consumeSuppressedCancelKeyForKeyCode:keyCode isKeyUp:(type == kCGEventKeyUp)]) {
+            return monitor.canConsumeGlobalKeyEvents ? NULL : event;
+        }
+
         if (isRepeat) {
             return event;
         }
@@ -107,6 +115,12 @@ static CGEventRef hotkeyEventCallback(CGEventTapProxy proxy,
         // When handled, suppress both keyDown and keyUp so the typed digit
         // does not leak into the user's target app.
         if (type == kCGEventKeyDown && [monitor handleNumberKeyWithKeyCode:keyCode]) {
+            return monitor.canConsumeGlobalKeyEvents ? NULL : event;
+        }
+
+        // Cancel hotkey (keyDown-kind). Only fires while a session is active
+        // (cancelKeyHandler armed); otherwise the key passes through untouched.
+        if (type == kCGEventKeyDown && [monitor handleCancelKeyDownWithKeyCode:keyCode flags:flags]) {
             return monitor.canConsumeGlobalKeyEvents ? NULL : event;
         }
 
@@ -176,6 +190,11 @@ static CGEventRef hotkeyEventCallback(CGEventTapProxy proxy,
         _canConsumeGlobalKeyEvents = NO;
         _suppressedNumberKeyCodes = [NSMutableSet set];
         _suppressedHotkeyKeyCodes = [NSMutableSet set];
+        _suppressedCancelKeyCodes = [NSMutableSet set];
+        _cancelEnabled = YES;
+        _cancelKeyCode = 53;       // kVK_Escape
+        _cancelModifierFlag = 0;
+        _cancelMatchKind = SPHotkeyMatchKindKeyDown;
     }
     return self;
 }
@@ -312,6 +331,75 @@ static CGEventRef hotkeyEventCallback(CGEventTapProxy proxy,
     return YES;
 }
 
+#pragma mark - Cancel Hotkey
+
+/// Generic modifier flag contributed by a modifier-only trigger key.
+/// In hold mode the trigger stays physically pressed while the user hits the
+/// cancel key, so its flag must be ignored when matching cancel modifiers.
+- (NSUInteger)triggerContributedModifierFlag {
+    if (![self isModifierOnlyMatchKind:self.targetMatchKind]) return 0;
+    switch (self.targetKeyCode) {
+        case 63:  // kVK_Function
+        case 179: // Globe
+            return NSEventModifierFlagFunction;
+        case 58:  // kVK_Option
+        case 61:  // kVK_RightOption
+            return NSEventModifierFlagOption;
+        case 55:  // kVK_Command
+        case 54:  // kVK_RightCommand
+            return NSEventModifierFlagCommand;
+        case 59:  // kVK_Control
+        case 62:  // kVK_RightControl
+            return NSEventModifierFlagControl;
+        default:
+            return 0;
+    }
+}
+
+- (BOOL)handleCancelKeyDownWithKeyCode:(NSInteger)keyCode flags:(NSUInteger)flags {
+    if (!self.cancelEnabled || !self.cancelKeyHandler) return NO;
+    if (self.cancelMatchKind != SPHotkeyMatchKindKeyDown) return NO;
+    if (keyCode != self.cancelKeyCode) return NO;
+
+    NSUInteger effectiveFlags = flags & ~[self triggerContributedModifierFlag];
+    if (![self keyModifiers:effectiveFlags matchRequiredModifiers:self.cancelModifierFlag]) return NO;
+
+    NSLog(@"[Koe] Cancel hotkey pressed (keyCode=%ld)", (long)keyCode);
+    // Suppress the matching keyUp too, and dedupe the second event source
+    // (CGEventTap + NSEvent monitor both observe the same keystroke).
+    [self.suppressedCancelKeyCodes addObject:@(keyCode)];
+
+    void (^handler)(void) = self.cancelKeyHandler;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        handler();
+    });
+    return YES;
+}
+
+- (void)handleCancelFlagsChangedWithKeyCode:(NSInteger)keyCode flags:(NSUInteger)flags {
+    if (!self.cancelEnabled || !self.cancelKeyHandler) return;
+    if (self.cancelMatchKind != SPHotkeyMatchKindModifierOnly) return;
+    if (keyCode != self.cancelKeyCode) return;
+    if ((flags & self.cancelModifierFlag) == 0) return; // fire on press, not release
+
+    NSLog(@"[Koe] Cancel hotkey pressed (modifier keyCode=%ld)", (long)keyCode);
+    void (^handler)(void) = self.cancelKeyHandler;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        handler();
+    });
+}
+
+- (BOOL)consumeSuppressedCancelKeyForKeyCode:(NSInteger)keyCode isKeyUp:(BOOL)isKeyUp {
+    NSNumber *keyCodeNumber = @(keyCode);
+    if (![self.suppressedCancelKeyCodes containsObject:keyCodeNumber]) {
+        return NO;
+    }
+    if (isKeyUp) {
+        [self.suppressedCancelKeyCodes removeObject:keyCodeNumber];
+    }
+    return YES;
+}
+
 - (NSUInteger)currentModifierFlags {
     return [NSEvent modifierFlags] & SPHotkeyRelevantModifierMask;
 }
@@ -323,6 +411,8 @@ static CGEventRef hotkeyEventCallback(CGEventTapProxy proxy,
         NSUInteger flags = event.modifierFlags;
         NSInteger keyCode = event.keyCode;
         NSLog(@"[Koe] NSEvent FlagsChanged: keyCode=%ld flags=0x%lx", (long)keyCode, (unsigned long)flags);
+
+        [self handleCancelFlagsChangedWithKeyCode:keyCode flags:flags];
 
         if ([self isModifierOnlyMatchKind:self.targetMatchKind]) {
             if (![self isTargetKeyCode:keyCode]) {
@@ -345,10 +435,17 @@ static CGEventRef hotkeyEventCallback(CGEventTapProxy proxy,
         if ([self consumeSuppressedNumberKeyForKeyCode:keyCode isKeyUp:(event.type == NSEventTypeKeyUp)]) {
             return YES;
         }
+        if ([self consumeSuppressedCancelKeyForKeyCode:keyCode isKeyUp:(event.type == NSEventTypeKeyUp)]) {
+            return YES;
+        }
         if ([event isARepeat]) return NO;
         NSUInteger flags = event.modifierFlags;
 
         if (event.type == NSEventTypeKeyDown && [self handleNumberKeyWithKeyCode:keyCode]) {
+            return YES;
+        }
+
+        if (event.type == NSEventTypeKeyDown && [self handleCancelKeyDownWithKeyCode:keyCode flags:flags]) {
             return YES;
         }
 
@@ -416,6 +513,7 @@ static CGEventRef hotkeyEventCallback(CGEventTapProxy proxy,
     self.canConsumeGlobalKeyEvents = NO;
     [self.suppressedNumberKeyCodes removeAllObjects];
     [self.suppressedHotkeyKeyCodes removeAllObjects];
+    [self.suppressedCancelKeyCodes removeAllObjects];
     NSLog(@"[Koe] Hotkey monitor stopped");
 }
 
@@ -425,6 +523,8 @@ static CGEventRef hotkeyEventCallback(CGEventTapProxy proxy,
 
     // Log every flags-changed event for debugging
     NSLog(@"[Koe] FlagsChanged: keyCode=%ld flags=0x%llx", (long)keyCode, (unsigned long long)flags);
+
+    [self handleCancelFlagsChangedWithKeyCode:keyCode flags:(NSUInteger)flags];
 
     // Target key detection:
     // 1. Check if keyCode matches the configured trigger key

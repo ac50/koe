@@ -553,9 +553,17 @@ pub struct HotkeySection {
     )]
     pub trigger_key: String,
 
-    /// Legacy field kept only so older configs still deserialize cleanly.
-    /// Runtime no longer exposes or resolves a separate cancel hotkey.
-    #[serde(default, deserialize_with = "deserialize_string_or_int")]
+    /// Cancel key for aborting the current voice input session without
+    /// pasting.  Only active while a session is running — the key behaves
+    /// normally the rest of the time.
+    /// Options: "esc" (default), "none" (disable), the named modifier keys
+    /// listed for trigger_key, a raw keycode number, or a modifier combo
+    /// (e.g. "command+53").  A value equal to the trigger key disables
+    /// cancellation.
+    #[serde(
+        default = "default_cancel_key",
+        deserialize_with = "deserialize_string_or_int"
+    )]
     pub cancel_key: String,
 
     /// Trigger mode: "hold" (press-and-hold, default) or "toggle" (tap to start/stop).
@@ -593,6 +601,55 @@ impl HotkeySection {
 
     pub fn normalized_trigger_key(&self) -> String {
         Self::normalize_trigger_key_name(&self.trigger_key)
+    }
+
+    /// Resolve the configured cancel hotkey. Returns None when cancellation
+    /// is disabled ("none") or when the cancel key collides with the trigger.
+    pub fn resolve_cancel(&self) -> Option<HotkeyParams> {
+        let key = self.normalized_cancel_key();
+        if key == CANCEL_KEY_DISABLED {
+            return None;
+        }
+        let cancel = Self::resolve_key(&key);
+        // Catch collisions the string comparison misses (e.g. trigger_key
+        // "53" vs cancel_key "esc" naming the same physical key).
+        let trigger = self.resolve();
+        if cancel.key_code == trigger.key_code
+            || (trigger.alt_key_code != 0 && cancel.key_code == trigger.alt_key_code)
+        {
+            log::warn!("hotkey.cancel_key resolves to the trigger key; disabling cancel hotkey");
+            return None;
+        }
+        Some(cancel)
+    }
+
+    pub fn normalized_cancel_key(&self) -> String {
+        let normalized = Self::normalize_cancel_key_name(&self.cancel_key);
+        if normalized != CANCEL_KEY_DISABLED && normalized == self.normalized_trigger_key() {
+            log::warn!(
+                "hotkey.cancel_key '{normalized}' matches trigger_key; disabling cancel hotkey"
+            );
+            return CANCEL_KEY_DISABLED.into();
+        }
+        normalized
+    }
+
+    fn normalize_cancel_key_name(value: &str) -> String {
+        let trimmed = value.trim().to_ascii_lowercase();
+        match trimmed.as_str() {
+            "" => default_cancel_key(),
+            CANCEL_KEY_DISABLED | "off" | "disabled" => CANCEL_KEY_DISABLED.into(),
+            "esc" | "escape" => "esc".into(),
+            "left_option" | "right_option" | "left_command" | "right_command" | "left_control"
+            | "right_control" | "fn" => trimmed.clone(),
+            _ if Self::parse_raw_keycode(&trimmed).is_some() => {
+                Self::parse_raw_keycode(&trimmed).unwrap().to_string()
+            }
+            _ if Self::parse_hotkey_combo(&trimmed).is_some() => {
+                Self::parse_hotkey_combo(&trimmed).unwrap().normalized_value
+            }
+            _ => default_cancel_key(),
+        }
     }
 
     fn normalize_trigger_key_name(value: &str) -> String {
@@ -732,6 +789,12 @@ impl HotkeySection {
                 alt_key_code: 0,
                 modifier_flag: 0x00002000, // NX_DEVICERCTLKEYMASK
                 match_kind: HotkeyMatchKind::ModifierOnly,
+            },
+            "esc" => HotkeyParams {
+                key_code: 53, // kVK_Escape
+                alt_key_code: 0,
+                modifier_flag: 0,
+                match_kind: HotkeyMatchKind::KeyDown,
             },
             _ if Self::parse_hotkey_combo(key).is_some() => {
                 let combo = Self::parse_hotkey_combo(key).unwrap();
@@ -954,6 +1017,13 @@ fn default_system_prompt_path() -> String {
 }
 fn default_trigger_key() -> String {
     "fn".into()
+}
+
+/// Normalized cancel-key value meaning "cancellation disabled".
+const CANCEL_KEY_DISABLED: &str = "none";
+
+fn default_cancel_key() -> String {
+    "esc".into()
 }
 
 fn default_trigger_mode() -> String {
@@ -1769,6 +1839,8 @@ hotkey:
   # 也可以填 macOS keycode 数字来使用非修饰键，例如 122 (F1)、120 (F2)、99 (F3) 等
   trigger_key: "fn"
   trigger_mode: "hold"                 # hold | toggle
+  # 取消键：会话进行中按下可放弃本次输入（不粘贴）。esc | none | 修饰键名 | keycode 数字
+  cancel_key: "esc"
 
 overlay:
   font_family: "system"
@@ -1888,6 +1960,80 @@ mod tests {
         assert_eq!(resolved.alt_key_code, 0);
         assert_eq!(resolved.modifier_flag, 0x0010_0000 | 0x0002_0000);
         assert_eq!(resolved.match_kind, HotkeyMatchKind::KeyDown);
+    }
+
+    #[test]
+    fn cancel_key_defaults_to_esc_when_unset() {
+        let h = HotkeySection {
+            trigger_key: "fn".into(),
+            cancel_key: "".into(),
+            trigger_mode: "hold".into(),
+        };
+        assert_eq!(h.normalized_cancel_key(), "esc");
+
+        let params = h.resolve_cancel().expect("default cancel key resolves");
+        assert_eq!(params.key_code, 53);
+        assert_eq!(params.modifier_flag, 0);
+        assert_eq!(params.match_kind, HotkeyMatchKind::KeyDown);
+    }
+
+    #[test]
+    fn cancel_key_none_disables_cancellation() {
+        for value in ["none", "off", "disabled"] {
+            let h = HotkeySection {
+                trigger_key: "fn".into(),
+                cancel_key: value.into(),
+                trigger_mode: "hold".into(),
+            };
+            assert_eq!(h.normalized_cancel_key(), CANCEL_KEY_DISABLED);
+            assert!(h.resolve_cancel().is_none());
+        }
+    }
+
+    #[test]
+    fn cancel_key_matching_trigger_is_disabled() {
+        let h = HotkeySection {
+            trigger_key: "left_option".into(),
+            cancel_key: "left_option".into(),
+            trigger_mode: "hold".into(),
+        };
+        assert_eq!(h.normalized_cancel_key(), CANCEL_KEY_DISABLED);
+        assert!(h.resolve_cancel().is_none());
+    }
+
+    #[test]
+    fn cancel_key_named_modifier_resolves_modifier_only() {
+        let h = HotkeySection {
+            trigger_key: "fn".into(),
+            cancel_key: "right_command".into(),
+            trigger_mode: "hold".into(),
+        };
+        let params = h.resolve_cancel().expect("modifier cancel key resolves");
+        assert_eq!(params.key_code, 54);
+        assert_eq!(params.match_kind, HotkeyMatchKind::ModifierOnly);
+    }
+
+    #[test]
+    fn cancel_key_combo_resolves_keydown() {
+        let h = HotkeySection {
+            trigger_key: "fn".into(),
+            cancel_key: "option+53".into(),
+            trigger_mode: "hold".into(),
+        };
+        let params = h.resolve_cancel().expect("combo cancel key resolves");
+        assert_eq!(params.key_code, 53);
+        assert_eq!(params.modifier_flag, 0x0008_0000);
+        assert_eq!(params.match_kind, HotkeyMatchKind::KeyDown);
+    }
+
+    #[test]
+    fn cancel_key_invalid_value_falls_back_to_esc() {
+        let h = HotkeySection {
+            trigger_key: "fn".into(),
+            cancel_key: "nonexistent".into(),
+            trigger_mode: "hold".into(),
+        };
+        assert_eq!(h.normalized_cancel_key(), "esc");
     }
 
     #[test]

@@ -918,6 +918,7 @@ pub extern "C" fn sp_core_get_hotkey_config() -> SPHotkeyConfig {
     let global = CORE.lock().unwrap();
     if let Some(ref core) = *global {
         let params = core.config.hotkey.resolve();
+        let cancel = core.config.hotkey.resolve_cancel();
         let trigger_mode: u8 = if core.config.hotkey.trigger_mode == "toggle" {
             1
         } else {
@@ -929,6 +930,10 @@ pub extern "C" fn sp_core_get_hotkey_config() -> SPHotkeyConfig {
             trigger_modifier_flag: params.modifier_flag,
             trigger_match_kind: params.match_kind as u8,
             trigger_mode,
+            cancel_enabled: cancel.is_some(),
+            cancel_key_code: cancel.map_or(0, |c| c.key_code),
+            cancel_modifier_flag: cancel.map_or(0, |c| c.modifier_flag),
+            cancel_match_kind: cancel.map_or(1, |c| c.match_kind as u8),
         }
     } else {
         SPHotkeyConfig {
@@ -937,6 +942,10 @@ pub extern "C" fn sp_core_get_hotkey_config() -> SPHotkeyConfig {
             trigger_modifier_flag: 0x00800000,
             trigger_match_kind: 0,
             trigger_mode: 0,
+            cancel_enabled: true,
+            cancel_key_code: 53, // kVK_Escape
+            cancel_modifier_flag: 0,
+            cancel_match_kind: 1,
         }
     }
 }

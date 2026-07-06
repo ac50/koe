@@ -87,7 +87,11 @@ static BOOL configFlagEnabled(const char *keyPath) {
                    self.hotkeyMonitor.altKeyCode != hotkeyConfig.trigger_alt_key_code ||
                    self.hotkeyMonitor.targetModifierFlag != hotkeyConfig.trigger_modifier_flag ||
                    self.hotkeyMonitor.targetMatchKind != hotkeyConfig.trigger_match_kind ||
-                   self.hotkeyMonitor.triggerMode != hotkeyConfig.trigger_mode;
+                   self.hotkeyMonitor.triggerMode != hotkeyConfig.trigger_mode ||
+                   self.hotkeyMonitor.cancelEnabled != hotkeyConfig.cancel_enabled ||
+                   self.hotkeyMonitor.cancelKeyCode != hotkeyConfig.cancel_key_code ||
+                   self.hotkeyMonitor.cancelModifierFlag != hotkeyConfig.cancel_modifier_flag ||
+                   self.hotkeyMonitor.cancelMatchKind != hotkeyConfig.cancel_match_kind;
 
     if (!changed) return;
 
@@ -100,6 +104,10 @@ static BOOL configFlagEnabled(const char *keyPath) {
     self.hotkeyMonitor.targetModifierFlag = hotkeyConfig.trigger_modifier_flag;
     self.hotkeyMonitor.targetMatchKind = hotkeyConfig.trigger_match_kind;
     self.hotkeyMonitor.triggerMode = hotkeyConfig.trigger_mode;
+    self.hotkeyMonitor.cancelEnabled = hotkeyConfig.cancel_enabled;
+    self.hotkeyMonitor.cancelKeyCode = hotkeyConfig.cancel_key_code;
+    self.hotkeyMonitor.cancelModifierFlag = hotkeyConfig.cancel_modifier_flag;
+    self.hotkeyMonitor.cancelMatchKind = hotkeyConfig.cancel_match_kind;
 
     if (restartIfNeeded) {
         [self.hotkeyMonitor start];
@@ -321,6 +329,46 @@ static BOOL configFlagEnabled(const char *keyPath) {
     }
 }
 
+#pragma mark - Cancel Hotkey
+
+/// Arm the cancel hotkey for the session that was just started. The handler
+/// stays armed through ASR finalization and LLM correction so the user can
+/// abort at any point before the text is delivered.
+- (void)startCancelKeyMonitoringForCurrentSession {
+    uint64_t token = self.rustBridge.currentSessionToken;
+    __weak typeof(self) weakSelf = self;
+    self.hotkeyMonitor.cancelKeyHandler = ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf cancelActiveSessionWithToken:token];
+    };
+}
+
+- (void)stopCancelKeyMonitoring {
+    self.hotkeyMonitor.cancelKeyHandler = nil;
+}
+
+- (void)cancelActiveSessionWithToken:(uint64_t)token {
+    if (self.quitting) return;
+    if (token != self.rustBridge.currentSessionToken) return;
+    // Modifier cancel keys are observed by both event sources (CGEventTap and
+    // NSEvent monitor); once the session has settled, ignore the duplicate.
+    if (sessionStateAllowsConfigReload(self.sessionState)) return;
+
+    NSLog(@"[Koe] Cancel hotkey — aborting session (state=%@)", self.sessionState);
+    [self stopCancelKeyMonitoring];
+    [self cancelPendingSessionEnd];
+    [self.audioCaptureManager stopCapture];
+    [self.rustBridge cancelSession];
+    [self.hotkeyMonitor resetToIdle];
+    self.recordingStartTime = nil;
+    self.sessionState = @"idle";
+    [self.cuePlayer playStop];
+    [self.statusBarManager updateState:@"idle"];
+    [self.overlayPanel dismissToIdle];
+    [self applyDeferredConfigReloadIfNeeded];
+}
+
 - (void)hotkeyMonitorDidDetectHoldStart {
     NSLog(@"[Koe] Hold start detected");
     [self stopNumberKeyMonitoring];
@@ -342,6 +390,7 @@ static BOOL configFlagEnabled(const char *keyPath) {
         [self handleAudioCaptureError:@"Failed to start session"];
         return;
     }
+    [self startCancelKeyMonitoringForCurrentSession];
     [self startAudioCaptureWithRetry];
 }
 
@@ -383,6 +432,7 @@ static BOOL configFlagEnabled(const char *keyPath) {
         [self handleAudioCaptureError:@"Failed to start session"];
         return;
     }
+    [self startCancelKeyMonitoringForCurrentSession];
     [self startAudioCaptureWithRetry];
 }
 
@@ -441,6 +491,7 @@ static BOOL configFlagEnabled(const char *keyPath) {
 
 - (void)rustBridgeDidReceiveFinalText:(NSString *)text {
     if (self.quitting) return;
+    [self stopCancelKeyMonitoring];
     self.sessionState = @"idle";
     NSLog(@"[Koe] Final text received (%lu chars)", (unsigned long)text.length);
 
@@ -486,6 +537,7 @@ static BOOL configFlagEnabled(const char *keyPath) {
 
 - (void)rustBridgeDidEncounterError:(NSString *)message {
     if (self.quitting) return;
+    [self stopCancelKeyMonitoring];
     self.sessionState = @"failed";
     os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_ERROR, "[Koe] Session error: %{public}@", message ?: @"unknown error");
     NSLog(@"[Koe] Session error: %@", message);
@@ -612,6 +664,7 @@ static BOOL configFlagEnabled(const char *keyPath) {
 
 - (void)handleAudioCaptureError:(NSString *)reason {
     NSLog(@"[Koe] Audio capture error: %@", reason);
+    [self stopCancelKeyMonitoring];
     self.sessionState = @"error";
     self.showingError = YES;
     [self.cuePlayer playError];
@@ -666,6 +719,7 @@ static BOOL configFlagEnabled(const char *keyPath) {
 - (void)statusBarDidSelectQuit {
     self.quitting = YES;
     self.hotkeyMonitor.suspended = YES;
+    [self stopCancelKeyMonitoring];
 
     // Cancel any pending session-end block so it cannot trigger a paste
     // during the run-loop draining inside [NSApp terminate:].

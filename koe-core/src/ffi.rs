@@ -177,6 +177,14 @@ pub struct SPHotkeyConfig {
     pub trigger_match_kind: u8,
     /// Trigger mode: 0 = hold (press-and-hold), 1 = toggle (tap to start/stop)
     pub trigger_mode: u8,
+    /// Whether a cancel hotkey is active (false = cancellation disabled).
+    pub cancel_enabled: bool,
+    /// Cancel hotkey key code (e.g. 53 for ESC). Only valid when cancel_enabled.
+    pub cancel_key_code: u16,
+    /// Cancel hotkey modifier flag; same semantics as trigger_modifier_flag.
+    pub cancel_modifier_flag: u64,
+    /// Cancel hotkey match kind: 0 = modifier-only, 1 = keyDown/keyUp.
+    pub cancel_match_kind: u8,
 }
 
 /// Helper to convert a C string pointer to a Rust &str

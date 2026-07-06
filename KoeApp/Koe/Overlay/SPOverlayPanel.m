@@ -374,6 +374,14 @@ static BOOL SPOverlayShouldReduceMotion(void) {
     return NO;
 }
 
+/// States in which the overlay is (or is becoming) hidden and no session
+/// display cycle is running.
+static BOOL SPOverlayStateIsTerminal(NSString *state) {
+    return [state isEqualToString:@"idle"] ||
+           [state isEqualToString:@"completed"] ||
+           [state isEqualToString:@"cancelled"];
+}
+
 static NSRect SPOverlayPresentationStartFrame(NSRect finalFrame) {
     CGFloat insetX = fmin(10.0, floor(finalFrame.size.width * 0.018));
     CGFloat insetY = fmin(6.0, floor(finalFrame.size.height * 0.08));
@@ -1208,8 +1216,7 @@ typedef NS_ENUM(NSInteger, SPOverlayMode) {
         // is ordered in yet fully transparent while at rest — a lost hide
         // completion — counts as hidden.
         BOOL restingInvisible = self.panel.alphaValue <= 0.01 &&
-            ([self.currentState isEqualToString:@"idle"] ||
-             [self.currentState isEqualToString:@"completed"]);
+            SPOverlayStateIsTerminal(self.currentState);
         if (!restingInvisible) return;
     }
 
@@ -1305,8 +1312,8 @@ typedef NS_ENUM(NSInteger, SPOverlayMode) {
         [self restoreConfiguredAppearanceIfNeeded];
     }
 
-    BOOL willShowPanel = !([state isEqualToString:@"idle"] || [state isEqualToString:@"completed"]);
-    if (willShowPanel) {
+    BOOL isTerminalState = SPOverlayStateIsTerminal(state);
+    if (!isTerminalState) {
         [self rebuildPanelIfHidden];
     }
 
@@ -1328,7 +1335,7 @@ typedef NS_ENUM(NSInteger, SPOverlayMode) {
         self.contentView.interimText = nil;
     }
 
-    if ([state isEqualToString:@"idle"] || [state isEqualToString:@"completed"]) {
+    if (isTerminalState) {
         self.sessionMaxWidth = 0;
         self.sessionMaxHeight = 0;
         [self hide];
@@ -2037,8 +2044,7 @@ static NSArray<SPDiffEntry *> *SPMergeReplacements(NSArray<SPDiffEntry *> *diff)
         if (!strongSelf) return;
         // A newer show cycle (or a rebuild) owns the panel now.
         if (strongSelf.showGeneration != generation || strongSelf.panel != panel) return;
-        if ([strongSelf.currentState isEqualToString:@"idle"] ||
-            [strongSelf.currentState isEqualToString:@"completed"]) return;
+        if (SPOverlayStateIsTerminal(strongSelf.currentState)) return;
         if (!panel.isVisible) return;
 
         if (panel.alphaValue < 0.99) {
@@ -2092,7 +2098,7 @@ static NSArray<SPDiffEntry *> *SPMergeReplacements(NSArray<SPDiffEntry *> *diff)
         self.panel.animator.alphaValue = 0.0;
     } completionHandler:^{
         [self resetMotionPresentationState];
-        if ([self.currentState isEqualToString:@"idle"] || [self.currentState isEqualToString:@"completed"]) {
+        if (SPOverlayStateIsTerminal(self.currentState)) {
             [self.panel orderOut:nil];
         }
     }];
