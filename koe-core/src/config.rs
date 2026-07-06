@@ -13,6 +13,8 @@ pub struct Config {
     #[serde(default)]
     pub feedback: FeedbackSection,
     #[serde(default)]
+    pub paste: PasteSection,
+    #[serde(default)]
     pub dictionary: DictionarySection,
     #[serde(default)]
     pub hotkey: HotkeySection,
@@ -493,6 +495,15 @@ pub struct FeedbackSection {
     pub stop_sound: bool,
     #[serde(default)]
     pub error_sound: bool,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct PasteSection {
+    /// Keep the recognized result on the clipboard after pasting, instead of
+    /// restoring the previous clipboard contents (mirrors the behavior of
+    /// template rewrites). Read by the app layer at paste time.
+    #[serde(default)]
+    pub copy_result_to_clipboard: bool,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -1137,6 +1148,11 @@ impl Default for LlmSection {
     }
 }
 impl Default for FeedbackSection {
+    fn default() -> Self {
+        serde_yaml::from_str("{}").unwrap()
+    }
+}
+impl Default for PasteSection {
     fn default() -> Self {
         serde_yaml::from_str("{}").unwrap()
     }
@@ -1831,6 +1847,10 @@ feedback:
   stop_sound: false
   error_sound: false
 
+paste:
+  # 识别成功后把结果保留在剪贴板（不恢复此前的剪贴板内容），与模板改写行为一致
+  copy_result_to_clipboard: false
+
 dictionary:
   path: "dictionary.txt"  # relative to ~/.koe/
 
@@ -2034,6 +2054,16 @@ mod tests {
             trigger_mode: "hold".into(),
         };
         assert_eq!(h.normalized_cancel_key(), "esc");
+    }
+
+    #[test]
+    fn paste_section_defaults_to_not_copying_result() {
+        let config = Config::default();
+        assert!(!config.paste.copy_result_to_clipboard);
+
+        let parsed: Config =
+            serde_yaml::from_str("paste:\n  copy_result_to_clipboard: true\n").unwrap();
+        assert!(parsed.paste.copy_result_to_clipboard);
     }
 
     #[test]

@@ -387,6 +387,22 @@ shortcut combination directly in the Controls pane. Recorded combinations are
 normalized in config and shown with friendly labels in the menu bar and settings
 UI instead of raw numeric key values.
 
+#### Paste
+
+```yaml
+paste:
+  # Keep the recognized result on the clipboard after pasting, instead of
+  # restoring the previous clipboard contents — the same behavior template
+  # rewrites use. Default: false (the previous clipboard is restored ~1.5s
+  # after pasting).
+  copy_result_to_clipboard: false
+```
+
+With `copy_result_to_clipboard: true`, every successful recognition leaves the
+final (corrected) text on the clipboard in addition to pasting it, so you can
+immediately paste it again elsewhere. When accessibility permission is missing,
+the result is always left on the clipboard regardless of this setting.
+
 #### Dictionary
 
 ```yaml

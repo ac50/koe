@@ -513,8 +513,14 @@ static BOOL configFlagEnabled(const char *keyPath) {
     [self.statusBarManager updateState:@"pasting"];
     [self.overlayPanel updateState:@"pasting"];
 
-    // Backup clipboard, write text, paste, restore
-    [self.clipboardManager backup];
+    // Backup clipboard, write text, paste, then restore the previous
+    // clipboard contents.  With paste.copy_result_to_clipboard enabled the
+    // result stays on the clipboard instead (same as template rewrites), so
+    // the backup/restore pair is skipped entirely.
+    BOOL keepResultOnClipboard = configFlagEnabled("paste.copy_result_to_clipboard");
+    if (!keepResultOnClipboard) {
+        [self.clipboardManager backup];
+    }
     [self.clipboardManager writeText:text];
 
     uint64_t token = self.rustBridge.currentSessionToken;
@@ -525,7 +531,11 @@ static BOOL configFlagEnabled(const char *keyPath) {
     if (accessOK) {
         [self.pasteManager simulatePasteWithCompletion:^{
             NSLog(@"[Koe] Paste completion callback fired");
-            [self.clipboardManager scheduleRestoreAfterDelay:1500];
+            if (keepResultOnClipboard) {
+                NSLog(@"[Koe] Result kept on clipboard (paste.copy_result_to_clipboard)");
+            } else {
+                [self.clipboardManager scheduleRestoreAfterDelay:1500];
+            }
             if (token != self.rustBridge.currentSessionToken) return;
             [self.statusBarManager updateState:@"idle"];
             [self showPromptTemplateButtonsIfNeededOrDismiss];
