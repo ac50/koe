@@ -95,3 +95,16 @@ targets:
     frameworks:
       - XCTest
       - Foundation
+      - AppKit
+      - ApplicationServices
+      - Carbon
+      - QuartzCore
+
+schemes:
+  KoeLogicTests:
+    build:
+      targets:
+        KoeLogicTests: test
+    test:
+      targets:
+        - KoeLogicTests
