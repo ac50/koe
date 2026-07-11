@@ -11,6 +11,7 @@
 #import "SPOverlayPanel.h"
 #import "SPHistoryManager.h"
 #import "SPSetupWizardWindowController.h"
+#import "SPSessionStatePolicy.h"
 #import "SPUpdateManager.h"
 #import "SPLocalization.h"
 #import "koe_core.h"
@@ -26,14 +27,6 @@
 @property (nonatomic, copy) NSString *lastAsrText;
 @property (nonatomic, strong) id numberKeyMonitor;
 @end
-
-static BOOL sessionStateAllowsConfigReload(NSString *state) {
-    if (state.length == 0) return YES;
-    return [state isEqualToString:@"idle"] ||
-           [state isEqualToString:@"completed"] ||
-           [state isEqualToString:@"failed"] ||
-           [state isEqualToString:@"error"];
-}
 
 @implementation SPAppDelegate
 
@@ -129,7 +122,7 @@ static BOOL configFlagEnabled(const char *keyPath) {
 }
 
 - (void)reloadConfigAndApplyHotkeyIfSafe {
-    if (!sessionStateAllowsConfigReload(self.sessionState)) {
+    if (!SPSessionStateAllowsConfigReload(self.sessionState)) {
         self.hasPendingConfigReload = YES;
         NSLog(@"[Koe] Deferring config reload until session becomes idle (state=%@)", self.sessionState ?: @"unknown");
         return;
@@ -141,7 +134,7 @@ static BOOL configFlagEnabled(const char *keyPath) {
 
 - (void)applyDeferredConfigReloadIfNeeded {
     if (!self.hasPendingConfigReload) return;
-    if (!sessionStateAllowsConfigReload(self.sessionState)) return;
+    if (!SPSessionStateAllowsConfigReload(self.sessionState)) return;
 
     NSLog(@"[Koe] Applying deferred config reload");
     self.hasPendingConfigReload = NO;
@@ -350,10 +343,21 @@ static BOOL configFlagEnabled(const char *keyPath) {
 
 - (void)cancelActiveSessionWithToken:(uint64_t)token {
     if (self.quitting) return;
-    if (token != self.rustBridge.currentSessionToken) return;
-    // Modifier cancel keys are observed by both event sources (CGEventTap and
-    // NSEvent monitor); once the session has settled, ignore the duplicate.
-    if (sessionStateAllowsConfigReload(self.sessionState)) return;
+
+    BOOL tokenMatches = (token == self.rustBridge.currentSessionToken);
+    switch (SPCancelPressActionForState(self.sessionState, tokenMatches)) {
+        case SPCancelPressActionIgnore:
+            return;
+        case SPCancelPressActionDisarm:
+            // Settled session — nothing to abort. Reached via the duplicate
+            // dispatch of a modifier cancel key (both event sources observe
+            // the same press), or via a handler that outlived its session;
+            // disarm so the cancel key stops being consumed.
+            [self stopCancelKeyMonitoring];
+            return;
+        case SPCancelPressActionAbort:
+            break;
+    }
 
     NSLog(@"[Koe] Cancel hotkey — aborting session (state=%@)", self.sessionState);
     [self stopCancelKeyMonitoring];
@@ -655,6 +659,12 @@ static BOOL configFlagEnabled(const char *keyPath) {
 - (void)rustBridgeDidChangeState:(NSString *)state {
     if (self.quitting || self.showingError) return;
     self.sessionState = state;
+    // A session can settle with neither final text nor an error — a silent
+    // recording emits only "idle". Disarm on every terminal state, or the
+    // armed handler keeps consuming the cancel key system-wide.
+    if (SPSessionStateIsTerminal(state)) {
+        [self stopCancelKeyMonitoring];
+    }
     [self.statusBarManager updateState:state];
     [self.overlayPanel updateState:state];
     [self applyDeferredConfigReloadIfNeeded];

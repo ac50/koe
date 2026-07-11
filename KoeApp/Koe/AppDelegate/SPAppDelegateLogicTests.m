@@ -1,6 +1,7 @@
 #import <XCTest/XCTest.h>
 #import <objc/runtime.h>
 #import "SPHotkeyMonitor.h"
+#import "SPSessionStatePolicy.h"
 
 @interface SPAppDelegateSessionStateTestProxy : NSObject
 @property (nonatomic, copy) NSString *sessionState;
@@ -11,14 +12,6 @@
 - (void)applyDeferredConfigReloadIfNeeded;
 @end
 
-static BOOL sessionStateAllowsConfigReloadForTest(NSString *state) {
-    if (state.length == 0) return YES;
-    return [state isEqualToString:@"idle"] ||
-           [state isEqualToString:@"completed"] ||
-           [state isEqualToString:@"failed"] ||
-           [state isEqualToString:@"error"];
-}
-
 @implementation SPAppDelegateSessionStateTestProxy
 
 - (void)reloadConfigAndApplyHotkey {
@@ -26,7 +19,7 @@ static BOOL sessionStateAllowsConfigReloadForTest(NSString *state) {
 }
 
 - (void)reloadConfigAndApplyHotkeyIfSafe {
-    if (!sessionStateAllowsConfigReloadForTest(self.sessionState)) {
+    if (!SPSessionStateAllowsConfigReload(self.sessionState)) {
         self.hasPendingConfigReload = YES;
         return;
     }
@@ -37,10 +30,55 @@ static BOOL sessionStateAllowsConfigReloadForTest(NSString *state) {
 
 - (void)applyDeferredConfigReloadIfNeeded {
     if (!self.hasPendingConfigReload) return;
-    if (!sessionStateAllowsConfigReloadForTest(self.sessionState)) return;
+    if (!SPSessionStateAllowsConfigReload(self.sessionState)) return;
 
     self.hasPendingConfigReload = NO;
     [self reloadConfigAndApplyHotkey];
+}
+
+@end
+
+// Mirrors SPAppDelegate's cancel-hotkey wiring, which cannot link into this
+// bundle because SPAppDelegate.m imports the koe_core FFI. The decisions live
+// in SPSessionStatePolicy (real code, compiled into this bundle); the proxy
+// only records the side effects. Keep the wiring in sync with
+// rustBridgeDidChangeState: and cancelActiveSessionWithToken:.
+@interface SPAppDelegateCancelLifecycleTestProxy : NSObject
+@property (nonatomic, copy) NSString *sessionState;
+@property (nonatomic, assign) uint64_t currentSessionToken;
+@property (nonatomic, assign) BOOL quitting;
+@property (nonatomic, assign) BOOL showingError;
+@property (nonatomic, assign) BOOL cancelArmed;
+@property (nonatomic, assign) NSInteger abortCount;
+- (void)rustBridgeDidChangeState:(NSString *)state;
+- (void)cancelActiveSessionWithToken:(uint64_t)token;
+@end
+
+@implementation SPAppDelegateCancelLifecycleTestProxy
+
+- (void)rustBridgeDidChangeState:(NSString *)state {
+    if (self.quitting || self.showingError) return;
+    self.sessionState = state;
+    if (SPSessionStateIsTerminal(state)) {
+        self.cancelArmed = NO;
+    }
+}
+
+- (void)cancelActiveSessionWithToken:(uint64_t)token {
+    if (self.quitting) return;
+    BOOL tokenMatches = (token == self.currentSessionToken);
+    switch (SPCancelPressActionForState(self.sessionState, tokenMatches)) {
+        case SPCancelPressActionIgnore:
+            return;
+        case SPCancelPressActionDisarm:
+            self.cancelArmed = NO;
+            return;
+        case SPCancelPressActionAbort:
+            break;
+    }
+    self.abortCount += 1;
+    self.cancelArmed = NO;
+    self.sessionState = @"idle";
 }
 
 @end
@@ -136,6 +174,135 @@ static void SPInstallCurrentModifierFlagsStub(void) {
 
     XCTAssertFalse(proxy.hasPendingConfigReload);
     XCTAssertEqual(proxy.reloadCount, 1);
+}
+
+#pragma mark - Session state policy
+
+- (void)testSettledStatesAreTerminal {
+    XCTAssertTrue(SPSessionStateIsTerminal(@"idle"));
+    XCTAssertTrue(SPSessionStateIsTerminal(@"completed"));
+    XCTAssertTrue(SPSessionStateIsTerminal(@"failed"));
+    XCTAssertTrue(SPSessionStateIsTerminal(@"error"));
+    XCTAssertTrue(SPSessionStateIsTerminal(@"cancelled"));
+}
+
+- (void)testInFlightStatesAreNotTerminal {
+    XCTAssertFalse(SPSessionStateIsTerminal(@"recording"));
+    XCTAssertFalse(SPSessionStateIsTerminal(@"recording_hold"));
+    XCTAssertFalse(SPSessionStateIsTerminal(@"recording_toggle"));
+    XCTAssertFalse(SPSessionStateIsTerminal(@"finalizing_asr"));
+    XCTAssertFalse(SPSessionStateIsTerminal(@"correcting"));
+    XCTAssertFalse(SPSessionStateIsTerminal(@"preparing_paste"));
+    XCTAssertFalse(SPSessionStateIsTerminal(@"unknown"));
+    XCTAssertFalse(SPSessionStateIsTerminal(@""));
+    XCTAssertFalse(SPSessionStateIsTerminal(nil));
+}
+
+- (void)testCancelledIsTerminalButDefersConfigReload {
+    // "cancelled" settles the session (the cancel hotkey must disarm) but the
+    // Rust core follows it with "idle" almost immediately, so config reloads
+    // keep waiting for the follow-up state.
+    XCTAssertTrue(SPSessionStateIsTerminal(@"cancelled"));
+    XCTAssertFalse(SPSessionStateAllowsConfigReload(@"cancelled"));
+}
+
+- (void)testCancelPressActionAbortsInFlightSessions {
+    XCTAssertEqual(SPCancelPressActionForState(@"recording_hold", YES), SPCancelPressActionAbort);
+    XCTAssertEqual(SPCancelPressActionForState(@"recording_toggle", YES), SPCancelPressActionAbort);
+    XCTAssertEqual(SPCancelPressActionForState(@"finalizing_asr", YES), SPCancelPressActionAbort);
+    XCTAssertEqual(SPCancelPressActionForState(@"correcting", YES), SPCancelPressActionAbort);
+    XCTAssertEqual(SPCancelPressActionForState(@"preparing_paste", YES), SPCancelPressActionAbort);
+}
+
+- (void)testCancelPressActionDisarmsSettledSessions {
+    XCTAssertEqual(SPCancelPressActionForState(@"idle", YES), SPCancelPressActionDisarm);
+    XCTAssertEqual(SPCancelPressActionForState(@"failed", YES), SPCancelPressActionDisarm);
+    XCTAssertEqual(SPCancelPressActionForState(@"error", YES), SPCancelPressActionDisarm);
+    XCTAssertEqual(SPCancelPressActionForState(@"cancelled", YES), SPCancelPressActionDisarm);
+}
+
+- (void)testCancelPressActionDisarmsOnUnknownState {
+    // An armed handler with no known session state is stale; disarm quietly
+    // rather than firing the abort side effects (stop cue, overlay dismiss).
+    XCTAssertEqual(SPCancelPressActionForState(@"", YES), SPCancelPressActionDisarm);
+    XCTAssertEqual(SPCancelPressActionForState(nil, YES), SPCancelPressActionDisarm);
+}
+
+- (void)testCancelPressActionIgnoresSupersededTokens {
+    XCTAssertEqual(SPCancelPressActionForState(@"recording_hold", NO), SPCancelPressActionIgnore);
+    XCTAssertEqual(SPCancelPressActionForState(@"idle", NO), SPCancelPressActionIgnore);
+}
+
+#pragma mark - Cancel hotkey lifecycle
+
+- (void)testSilentSessionSettleDisarmsCancelKey {
+    // Regression: a silent recording settles with only a state change — no
+    // final text, no error. The armed handler used to survive it and swallow
+    // the cancel key (default ESC) system-wide until a later session settled.
+    SPAppDelegateCancelLifecycleTestProxy *proxy = [SPAppDelegateCancelLifecycleTestProxy new];
+    proxy.sessionState = @"recording_hold";
+    proxy.currentSessionToken = 1;
+    proxy.cancelArmed = YES;
+
+    [proxy rustBridgeDidChangeState:@"idle"];
+
+    XCTAssertFalse(proxy.cancelArmed);
+    XCTAssertEqual(proxy.abortCount, 0);
+}
+
+- (void)testInFlightStateChangesKeepCancelKeyArmed {
+    SPAppDelegateCancelLifecycleTestProxy *proxy = [SPAppDelegateCancelLifecycleTestProxy new];
+    proxy.sessionState = @"recording_hold";
+    proxy.currentSessionToken = 1;
+    proxy.cancelArmed = YES;
+
+    [proxy rustBridgeDidChangeState:@"finalizing_asr"];
+    [proxy rustBridgeDidChangeState:@"correcting"];
+    [proxy rustBridgeDidChangeState:@"preparing_paste"];
+
+    XCTAssertTrue(proxy.cancelArmed);
+}
+
+- (void)testStaleCancelPressDisarmsWithoutAborting {
+    // Self-heal: if a stale handler is still armed after the session settled,
+    // the first cancel press must disarm it instead of early-returning and
+    // leaving the key swallowed forever.
+    SPAppDelegateCancelLifecycleTestProxy *proxy = [SPAppDelegateCancelLifecycleTestProxy new];
+    proxy.sessionState = @"idle";
+    proxy.currentSessionToken = 1;
+    proxy.cancelArmed = YES;
+
+    [proxy cancelActiveSessionWithToken:1];
+
+    XCTAssertFalse(proxy.cancelArmed);
+    XCTAssertEqual(proxy.abortCount, 0);
+}
+
+- (void)testCancelPressWithStaleTokenLeavesNewSessionArmed {
+    // A cancel dispatched for an old session must not disarm the handler the
+    // new session just armed.
+    SPAppDelegateCancelLifecycleTestProxy *proxy = [SPAppDelegateCancelLifecycleTestProxy new];
+    proxy.sessionState = @"recording_hold";
+    proxy.currentSessionToken = 2;
+    proxy.cancelArmed = YES;
+
+    [proxy cancelActiveSessionWithToken:1];
+
+    XCTAssertTrue(proxy.cancelArmed);
+    XCTAssertEqual(proxy.abortCount, 0);
+}
+
+- (void)testCancelPressAbortsActiveSession {
+    SPAppDelegateCancelLifecycleTestProxy *proxy = [SPAppDelegateCancelLifecycleTestProxy new];
+    proxy.sessionState = @"recording_toggle";
+    proxy.currentSessionToken = 1;
+    proxy.cancelArmed = YES;
+
+    [proxy cancelActiveSessionWithToken:1];
+
+    XCTAssertEqual(proxy.abortCount, 1);
+    XCTAssertFalse(proxy.cancelArmed);
+    XCTAssertEqualObjects(proxy.sessionState, @"idle");
 }
 
 - (void)testModifierReleaseDebounceDoesNotEndHoldWhileModifierStillDown {

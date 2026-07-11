@@ -133,6 +133,7 @@ targets:
     platform: macOS
     sources:
       - path: Koe/AppDelegate/SPAppDelegateLogicTests.m
+      - path: Koe/AppDelegate/SPSessionStatePolicy.m
       - path: Koe/Hotkey/SPHotkeyMonitor.m
     settings:
       base:
