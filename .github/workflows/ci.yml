@@ -27,8 +27,8 @@ jobs:
         with:
           key: host-tests
 
-      - name: Test Rust core
-        run: cargo test --manifest-path koe-core/Cargo.toml
+      - name: Test Rust workspace
+        run: cargo test --workspace
 
   test-logic:
     name: Test ObjC logic
