@@ -45,8 +45,7 @@ ASR provider support:
 
 Koe is **Apple Silicon only**. Two prebuilt apps are published per release:
 **Koe** (the standard app; cloud + Apple Speech providers) and **Koe MLX**
-(adds on-device MLX model support). Both are signed, notarized, and update
-themselves via Sparkle.
+(adds on-device MLX model support). Both are signed and notarized.
 
 ### Homebrew
 
@@ -63,21 +62,10 @@ You can also download the latest release directly from GitHub:
 
 ### App Updates
 
-Koe updates itself in-app via [Sparkle](https://sparkle-project.org/). Each build
-variant checks its own appcast feed hosted in this repository:
-
-- **Koe** (standard): `https://raw.githubusercontent.com/missuo/koe/main/docs/appcast.xml`
-- **Koe MLX**: `https://raw.githubusercontent.com/missuo/koe/main/docs/appcast-mlx.xml`
-
-Updates are checked automatically every 6 hours (and on demand from the menu bar
-with `Check for Updates...`). When a new version is available, Sparkle downloads
-the signed, notarized zip, verifies its EdDSA signature against the public key
-embedded in the app, and installs it in place — no browser round-trip.
-
-The appcasts (and the legacy `docs/update-feed.json` used by pre-Sparkle builds)
-are updated automatically by the release workflow on every tagged release; they
-are not edited by hand. See [docs/release-signing.md](docs/release-signing.md)
-for the full release pipeline.
+This fork has no in-app auto-update: builds here differ functionally from
+upstream releases, so the upstream update channel must not replace them.
+Install new versions manually from the fork's GitHub Releases. See
+[docs/release-signing.md](docs/release-signing.md) for the release pipeline.
 
 ### Build from Source
 

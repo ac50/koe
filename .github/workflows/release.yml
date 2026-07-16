@@ -28,12 +28,9 @@ on:
 permissions:
   contents: write
 
-env:
-  SPARKLE_VERSION: 2.9.4
-
 jobs:
   test:
-    name: Test Rust core
+    name: Test Rust workspace
     runs-on: macos-26
 
     steps:
@@ -48,14 +45,13 @@ jobs:
         with:
           key: host-tests
 
-      - name: Test Rust core
-        run: cargo test --manifest-path koe-core/Cargo.toml
+      - name: Test Rust workspace
+        run: cargo test --workspace
 
   build-arm64:
     # The two app variants build in parallel so the (much slower) MLX build
     # never delays the standard app. On tag pushes each variant uploads its
-    # zip to the GitHub Release as soon as it finishes; the appcast update
-    # still waits for both.
+    # zip to the GitHub Release as soon as it finishes.
     name: Build macOS arm64 (${{ matrix.variant }})
     needs: test
     runs-on: macos-26
@@ -132,28 +128,6 @@ jobs:
 
           echo "CODESIGN_IDENTITY=Developer ID Application" >> "$GITHUB_ENV"
 
-      - name: Set up Sparkle signing
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          SPARKLE_ED25519_PUBLIC_KEY: ${{ secrets.SPARKLE_ED25519_PUBLIC_KEY }}
-          SPARKLE_ED25519_PRIVATE_KEY: ${{ secrets.SPARKLE_ED25519_PRIVATE_KEY }}
-        run: |
-          set -euo pipefail
-          curl -fL "https://github.com/sparkle-project/Sparkle/releases/download/${SPARKLE_VERSION}/Sparkle-${SPARKLE_VERSION}.tar.xz" \
-            -o "$RUNNER_TEMP/sparkle.tar.xz"
-          mkdir -p "$RUNNER_TEMP/sparkle"
-          tar -xJf "$RUNNER_TEMP/sparkle.tar.xz" -C "$RUNNER_TEMP/sparkle"
-          xattr -dr com.apple.quarantine "$RUNNER_TEMP/sparkle" || true
-
-          KEY_FILE="$RUNNER_TEMP/sparkle_ed25519.key"
-          printf '%s' "$SPARKLE_ED25519_PRIVATE_KEY" > "$KEY_FILE"
-          chmod 600 "$KEY_FILE"
-
-          /usr/libexec/PlistBuddy -c "Set :SUPublicEDKey $SPARKLE_ED25519_PUBLIC_KEY" KoeApp/Koe/Info.plist
-
-          echo "SPARKLE_BIN=$RUNNER_TEMP/sparkle/bin" >> "$GITHUB_ENV"
-          echo "SPARKLE_PRIVATE_KEY_FILE=$KEY_FILE" >> "$GITHUB_ENV"
-
       - name: Build CLI
         run: cargo build --package koe-cli --release --target aarch64-apple-darwin
 
@@ -192,9 +166,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
-          path: |
-            ${{ matrix.zip }}
-            ${{ matrix.zip }}.sparkle.json
+          path: ${{ matrix.zip }}
           if-no-files-found: error
 
       - name: Upload to GitHub Release
@@ -219,45 +191,3 @@ jobs:
         if: always()
         run: |
           security delete-keychain "$RUNNER_TEMP/build.keychain-db" 2>/dev/null || true
-          rm -f "$RUNNER_TEMP/sparkle_ed25519.key"
-
-  release:
-    # The zips are uploaded by each build job as soon as they are ready; this
-    # job only updates the Sparkle feeds, which need BOTH variants' signing
-    # metadata, so it waits for the whole matrix.
-    name: Update Sparkle feeds
-    needs: build-arm64
-    runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
-
-    steps:
-      - name: Checkout main
-        uses: actions/checkout@v7
-        with:
-          ref: main
-
-      - name: Download build artifacts
-        uses: actions/download-artifact@v8
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Update Sparkle appcasts on main
-        if: ${{ !contains(github.ref_name, '-') }}
-        run: |
-          set -euo pipefail
-          python3 .github/scripts/update-feeds.py \
-            --tag "${GITHUB_REF_NAME}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --dist dist
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add docs/appcast.xml docs/appcast-mlx.xml docs/update-feed.json
-          if git diff --cached --quiet; then
-            echo "No feed changes to commit"
-            exit 0
-          fi
-          git commit -m "chore(release): update appcasts for ${GITHUB_REF_NAME}"
-          git pull --rebase origin main
-          git push origin HEAD:main

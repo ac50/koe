@@ -14,7 +14,6 @@
 #import "SPHistoryManager.h"
 #import "SPSetupWizardWindowController.h"
 #import "SPSessionStatePolicy.h"
-#import <Sparkle/Sparkle.h>
 #import "SPLocalization.h"
 #import "koe_core.h"
 #import <os/log.h>
@@ -205,11 +204,6 @@ static BOOL configFlagEnabled(const char *keyPath) {
     self.overlayPanel = [[SPOverlayPanel alloc] init];
     self.overlayPanel.delegate = self;
 
-    // Initialize Sparkle updater (feed URL and public key come from Info.plist)
-    self.updaterController = [[SPUStandardUpdaterController alloc] initWithStartingUpdater:YES
-                                                                           updaterDelegate:nil
-                                                                        userDriverDelegate:nil];
-
     // Request notification permission
     [self.permissionManager requestNotificationPermission];
 
@@ -284,7 +278,7 @@ static BOOL configFlagEnabled(const char *keyPath) {
     [self cancelPendingSessionEnd];
     // Cancel any scheduled CGEventPost paste/undo blocks. The status-bar quit
     // path already does this, but termination can also start elsewhere
-    // (Sparkle update relaunch, logout/shutdown) — without the cancel, a
+    // (logout/shutdown) — without the cancel, a
     // pending synthetic paste can still fire during run-loop draining and
     // leak key events into whichever app is focused.
     [self.pasteManager cancel];
@@ -1014,10 +1008,6 @@ static BOOL configFlagEnabled(const char *keyPath) {
         self.setupWizard.rustBridge = self.rustBridge;
     }
     [self.setupWizard showWindow:nil];
-}
-
-- (void)statusBarDidSelectCheckForUpdates {
-    [self.updaterController checkForUpdates:nil];
 }
 
 #pragma mark - SPSetupWizardDelegate
