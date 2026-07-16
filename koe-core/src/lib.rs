@@ -909,8 +909,11 @@ async fn run_session(
     }
     invoke_state_changed(session_token, "finalizing_asr");
 
-    // Wait for final result if we haven't received one yet
-    if !aggregator.has_final_result() && !asr_done {
+    // Wait for the transcript to settle if it hasn't yet. This must also
+    // cover the case where earlier utterances already finalized but the last
+    // one is still interim-only (trigger key released early): skipping the
+    // wait there would silently drop the trailing sentence.
+    if should_wait_for_final_result(&aggregator, asr_done) {
         let wait_result = timeout(
             Duration::from_millis(final_wait_timeout_ms),
             wait_for_final(session_token, asr.as_mut(), &mut aggregator),
@@ -940,7 +943,7 @@ async fn run_session(
         return;
     }
 
-    let asr_text = aggregator.best_text().to_string();
+    let asr_text = aggregator.committed_text();
     if asr_text.trim().is_empty() {
         // A silent recording is a valid no-op, not a user-visible failure.
         // Exit quietly so the app returns to idle without error sounds or alerts.
@@ -1137,6 +1140,17 @@ async fn run_session(
     cleanup_session(&session_arc);
 }
 
+/// Whether run_session should keep waiting for ASR results after the audio
+/// stream ends: until the transcript has a final AND no interim tail is left
+/// pending. An earlier utterance's Final must not cut short the last
+/// utterance that is still interim-only.
+fn should_wait_for_final_result(aggregator: &TranscriptAggregator, asr_done: bool) -> bool {
+    if asr_done {
+        return false;
+    }
+    !aggregator.has_final_result() || aggregator.has_pending_interim()
+}
+
 async fn wait_for_final(
     session_token: u64,
     asr: &mut dyn AsrProvider,
@@ -1147,7 +1161,11 @@ async fn wait_for_final(
             Ok(AsrEvent::Final(text)) => {
                 aggregator.update_final(&text);
                 invoke_interim_text(session_token, &aggregator.live_preview());
-                return None;
+                // A content-free Final (some providers send keep-alive
+                // finals) must not end the wait while a tail is pending.
+                if !aggregator.has_pending_interim() {
+                    return None;
+                }
             }
             Ok(AsrEvent::Interim(text)) => {
                 if !text.is_empty() {
@@ -2137,6 +2155,53 @@ mod tests {
         async fn close(&mut self) -> koe_asr::error::Result<()> {
             Ok(())
         }
+    }
+
+    // ── early-release trailing-sentence regression tests ────────────────
+
+    #[test]
+    fn waits_for_final_when_interim_pending_after_earlier_final() {
+        // Regression: an earlier utterance's Final must not skip the wait for
+        // the still-interim last utterance (early trigger release).
+        let mut agg = TranscriptAggregator::new();
+        agg.update_final("第一句。");
+        agg.update_interim("最后一句");
+        assert!(should_wait_for_final_result(&agg, false));
+    }
+
+    #[test]
+    fn skips_wait_when_transcript_fully_finalized() {
+        let mut agg = TranscriptAggregator::new();
+        agg.update_final("第一句。");
+        assert!(!should_wait_for_final_result(&agg, false));
+    }
+
+    #[test]
+    fn skips_wait_when_asr_done() {
+        let agg = TranscriptAggregator::new();
+        assert!(!should_wait_for_final_result(&agg, true));
+    }
+
+    #[test]
+    fn waits_when_no_final_yet() {
+        let mut agg = TranscriptAggregator::new();
+        agg.update_interim("唯一一句");
+        assert!(should_wait_for_final_result(&agg, false));
+    }
+
+    #[tokio::test]
+    async fn wait_for_final_runs_until_pending_interim_finalized() {
+        let mut mock = MockAsrProvider::new(vec![
+            Ok(AsrEvent::Final("".into())),
+            Ok(AsrEvent::Final("最后一句。".into())),
+        ]);
+        let mut agg = TranscriptAggregator::new();
+        agg.update_final("第一句。");
+        agg.update_interim("最后一句");
+        let result = wait_for_final(0, &mut mock, &mut agg).await;
+        assert!(result.is_none());
+        assert!(!agg.has_pending_interim());
+        assert_eq!(agg.committed_text(), "第一句。最后一句。");
     }
 
     // ── wait_for_final tests ────────────────────────────────────────────

@@ -119,6 +119,24 @@ impl TranscriptAggregator {
         self.has_final
     }
 
+    /// True when interim text exists that no Final has consumed yet.
+    pub fn has_pending_interim(&self) -> bool {
+        !self.interim_text.is_empty()
+    }
+
+    /// Text to commit when the session ends. Unlike `best_text`, a pending
+    /// interim tail is merged after the finalized text (same overlap logic
+    /// as `live_preview`) instead of being dropped, so an utterance the live
+    /// preview showed is never lost when the session closes before the
+    /// provider finalizes it (e.g. the trigger key was released early).
+    pub fn committed_text(&self) -> String {
+        if self.has_final && !self.final_text.is_empty() {
+            self.live_preview()
+        } else {
+            self.best_text().to_string()
+        }
+    }
+
     pub fn has_any_text(&self) -> bool {
         !self.final_text.is_empty()
             || !self.definite_text.is_empty()
@@ -140,6 +158,54 @@ impl TranscriptAggregator {
 impl Default for TranscriptAggregator {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_interim_tracks_unfinalized_tail() {
+        let mut agg = TranscriptAggregator::new();
+        assert!(!agg.has_pending_interim());
+        agg.update_final("第一句。");
+        agg.update_interim("第二句还没定稿");
+        assert!(agg.has_pending_interim());
+        agg.update_final("第二句已定稿。");
+        assert!(!agg.has_pending_interim());
+    }
+
+    #[test]
+    fn empty_final_does_not_consume_pending_interim() {
+        let mut agg = TranscriptAggregator::new();
+        agg.update_interim("尾句");
+        agg.update_final("");
+        assert!(agg.has_pending_interim());
+    }
+
+    #[test]
+    fn committed_text_keeps_pending_interim_tail() {
+        // Regression: releasing the trigger key before the provider finalizes
+        // the last utterance must not drop it from the committed transcript.
+        let mut agg = TranscriptAggregator::new();
+        agg.update_final("今天天气不错。");
+        agg.update_interim("我们去公园吧");
+        assert_eq!(agg.committed_text(), "今天天气不错。我们去公园吧");
+    }
+
+    #[test]
+    fn committed_text_matches_final_when_nothing_pending() {
+        let mut agg = TranscriptAggregator::new();
+        agg.update_final("完整的句子。");
+        assert_eq!(agg.committed_text(), "完整的句子。");
+    }
+
+    #[test]
+    fn committed_text_falls_back_to_interim_without_final() {
+        let mut agg = TranscriptAggregator::new();
+        agg.update_interim("只有流式结果");
+        assert_eq!(agg.committed_text(), "只有流式结果");
     }
 }
 
