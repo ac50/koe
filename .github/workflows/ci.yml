@@ -17,7 +17,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -36,10 +36,12 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install dependencies
-        run: brew install xcodegen
+        run: |
+          brew untap aws/tap 2>/dev/null || true
+          brew install xcodegen
         env:
           HOMEBREW_NO_AUTO_UPDATE: 1
 
@@ -59,15 +61,27 @@ jobs:
         working-directory: KoeApp
 
   build-arm64:
-    name: Build macOS arm64
+    name: Build macOS arm64 (${{ matrix.variant }})
     needs:
       - test-rust
       - test-logic
     runs-on: macos-26
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: standard
+            scheme: Koe
+            zip: Koe-macOS-arm64.zip
+            artifact: Koe-macOS-arm64
+          - variant: mlx
+            scheme: Koe-MLX
+            zip: Koe-MLX-macOS-arm64.zip
+            artifact: Koe-MLX-macOS-arm64
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -77,20 +91,25 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          key: aarch64-apple-darwin
+          # Per-variant: the two schemes build koe-core with different
+          # feature sets, so sharing one cache would thrash it.
+          key: aarch64-apple-darwin-${{ matrix.variant }}
 
       - name: Install dependencies
-        run: brew install xcodegen cmake
+        run: |
+          brew untap aws/tap 2>/dev/null || true
+          brew install xcodegen cmake
         env:
           HOMEBREW_NO_AUTO_UPDATE: 1
 
       - name: Cache Swift packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
-          path: KoeApp/build-ci/arm64/SourcePackages
-          key: spm-arm64-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Packages/**/Package.swift', 'Packages/**/Package.resolved') }}
+          path: KoeApp/build-ci/SourcePackages
+          key: spm-${{ runner.os }}-${{ runner.arch }}-${{ matrix.variant }}-${{ hashFiles('KoeApp/project.yml', 'Packages/**/Package.swift', 'Packages/**/Package.resolved') }}
           restore-keys: |
-            spm-arm64-${{ runner.os }}-${{ runner.arch }}-
+            spm-${{ runner.os }}-${{ runner.arch }}-${{ matrix.variant }}-
+            spm-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Build CLI
         run: cargo build --package koe-cli --release --target aarch64-apple-darwin
@@ -104,10 +123,12 @@ jobs:
           set -euo pipefail
           xcodebuild \
             -project Koe.xcodeproj \
-            -scheme Koe \
+            -scheme "${{ matrix.scheme }}" \
             -configuration Release \
-            -derivedDataPath build-ci/arm64 \
-            -clonedSourcePackagesDirPath build-ci/arm64/SourcePackages \
+            -skipPackagePluginValidation \
+            -skipMacroValidation \
+            -derivedDataPath "build-ci/${{ matrix.variant }}" \
+            -clonedSourcePackagesDirPath build-ci/SourcePackages \
             ARCHS=arm64 \
             ONLY_ACTIVE_ARCH=NO \
             build
@@ -116,7 +137,7 @@ jobs:
       - name: Package app
         run: |
           set -euo pipefail
-          APP_PATH="KoeApp/build-ci/arm64/Build/Products/Release/Koe.app"
+          APP_PATH="KoeApp/build-ci/${{ matrix.variant }}/Build/Products/Release/Koe.app"
           CLI_PATH="target/aarch64-apple-darwin/release/koe"
           test -d "$APP_PATH"
           test -x "$CLI_PATH"
@@ -124,49 +145,11 @@ jobs:
           chmod +x "$APP_PATH/Contents/MacOS/koe-cli"
           codesign --force --deep --sign - "$APP_PATH"
           codesign --verify --deep --strict --verbose=2 "$APP_PATH"
-          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" Koe-macOS-arm64.zip
-
-      - name: Generate lite Xcode project
-        run: xcodegen generate --spec project-lite.yml
-        working-directory: KoeApp
-
-      - name: Build lite app
-        run: |
-          set -euo pipefail
-          xcodebuild \
-            -project Koe.xcodeproj \
-            -scheme Koe-lite \
-            -configuration Release \
-            -derivedDataPath build-ci/arm64-lite \
-            -clonedSourcePackagesDirPath build-ci/arm64/SourcePackages \
-            ARCHS=arm64 \
-            ONLY_ACTIVE_ARCH=NO \
-            build
-        working-directory: KoeApp
-
-      - name: Package lite app
-        run: |
-          set -euo pipefail
-          APP_PATH="KoeApp/build-ci/arm64-lite/Build/Products/Release/Koe.app"
-          CLI_PATH="target/aarch64-apple-darwin/release/koe"
-          test -d "$APP_PATH"
-          test -x "$CLI_PATH"
-          cp "$CLI_PATH" "$APP_PATH/Contents/MacOS/koe-cli"
-          chmod +x "$APP_PATH/Contents/MacOS/koe-cli"
-          codesign --force --deep --sign - "$APP_PATH"
-          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
-          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" Koe-macOS-arm64-lite.zip
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "${{ matrix.zip }}"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Koe-macOS-arm64
-          path: Koe-macOS-arm64.zip
-          if-no-files-found: error
-
-      - name: Upload lite build artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: Koe-macOS-arm64-lite
-          path: Koe-macOS-arm64-lite.zip
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.zip }}
           if-no-files-found: error
