@@ -92,6 +92,10 @@
 @property (nonatomic, assign) NSInteger tapEndCount;
 @property (nonatomic, assign) NSInteger triggerBeginCount;
 @property (nonatomic, assign) NSInteger triggerCancelCount;
+/// Invoked after holdEndCount increments — lets tests wait for the hold to
+/// end instead of racing a fixed delay against the release debounce (loaded
+/// CI runners starve the run loop for longer than any reasonable margin).
+@property (nonatomic, copy) void (^onHoldEnd)(void);
 @end
 
 @implementation SPHotkeyMonitorTestDelegate
@@ -110,6 +114,7 @@
 
 - (void)hotkeyMonitorDidDetectHoldEnd {
     self.holdEndCount += 1;
+    if (self.onHoldEnd) self.onHoldEnd();
 }
 
 - (void)hotkeyMonitorDidDetectTapStart {
@@ -497,16 +502,20 @@ static void SPInstallCurrentModifierFlagsStub(void) {
 
     // Key physically released, but the release event never arrived.
     SPStubbedCurrentModifierFlags = 0;
+
+    // Event-driven wait: the debounced release hops global queue -> main run
+    // loop, and a starved CI runner can delay it past any fixed check point
+    // (observed 1.2s on a shared runner). Fulfill from the delegate instead
+    // of racing a second timer against the debounce.
+    XCTestExpectation *expectation = [self expectationWithDescription:@"resync release fires"];
+    delegate.onHoldEnd = ^{ [expectation fulfill]; };
+
     [monitor resyncTriggerStateAfterEventGap];
 
-    XCTestExpectation *expectation = [self expectationWithDescription:@"resync release fires"];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        XCTAssertEqual(delegate.holdStartCount, 1);
-        XCTAssertEqual(delegate.holdEndCount, 1);
-        [expectation fulfill];
-    });
-
-    [self waitForExpectations:@[expectation] timeout:1.0];
+    [self waitForExpectations:@[expectation] timeout:3.0];
+    XCTAssertEqual(delegate.holdStartCount, 1);
+    XCTAssertEqual(delegate.holdEndCount, 1);
+    XCTAssertFalse(monitor.triggerDown);
 }
 
 - (void)testResyncLeavesActiveHoldAloneWhileKeyStillDown {
