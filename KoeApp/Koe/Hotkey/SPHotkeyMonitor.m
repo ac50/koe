@@ -1,4 +1,5 @@
 #import "SPHotkeyMonitor.h"
+#import "SPTriggerResyncPolicy.h"
 #import <Cocoa/Cocoa.h>
 #import <Carbon/Carbon.h>
 #import <QuartzCore/QuartzCore.h>
@@ -75,6 +76,8 @@ typedef NS_ENUM(NSInteger, SPHotkeyState) {
 - (void)stopTapThread;
 - (void)updateTapModeIfNeeded;
 - (NSUInteger)currentModifierFlags;
+- (BOOL)isTriggerPhysicallyDown;
+- (void)resyncTriggerStateAfterEventGap;
 - (void)cancelPendingModifierRelease;
 - (void)scheduleModifierRelease;
 - (void)cancelDoubleTapTimer;
@@ -135,6 +138,12 @@ static CGEventRef hotkeyEventCallback(CGEventTapProxy proxy,
         // the CFRelease in -stop.
         if (monitor.running && monitor.eventTap) {
             CGEventTapEnable(monitor.eventTap, true);
+            // Whatever fired while the tap was disabled is gone (the NSEvent
+            // monitors defer to a tap that reports enabled). If that
+            // included the trigger release, re-align with physical state.
+            SPPerformOnMainRunLoop(^{
+                [monitor resyncTriggerStateAfterEventGap];
+            });
         }
         return event;
     }
@@ -357,6 +366,17 @@ static CGEventRef hotkeyEventCallback(CGEventTapProxy proxy,
     if (self.tapWantsActive == [self needsEventConsumption]) return;
     [self stopTapThread];
     [self startTapThread];
+    // The rebuild leaves a gap with no tap installed. A trigger event that
+    // fired inside it is gone for good: the old tap was disabled, the new
+    // one wasn't watching yet, and by the time the NSEvent monitors' copy
+    // runs on the main thread the new tap reports enabled, so handleNSEvent
+    // discards it. The arm/disarm of the cancel shortcut lands exactly at
+    // session start — while the trigger is still held — so a release lost
+    // here would leave the session recording forever. Re-align with the
+    // physical key state.
+    SPPerformOnMainRunLoop(^{
+        [self resyncTriggerStateAfterEventGap];
+    });
 }
 
 - (void)tapThreadMain:(dispatch_semaphore_t)readySemaphore {
@@ -675,7 +695,54 @@ static CGEventRef hotkeyEventCallback(CGEventTapProxy proxy,
 }
 
 - (NSUInteger)currentModifierFlags {
-    return [NSEvent modifierFlags] & SPHotkeyRelevantModifierMask;
+    // Query WindowServer's combined session state rather than +[NSEvent
+    // modifierFlags]: AppKit's snapshot lags the app's event stream, and a
+    // menu-bar app whose monitors deliberately discard events (see the tap
+    // deferral in handleNSEvent) can hold a stale Fn bit indefinitely — the
+    // release debounce would then re-assert triggerDown and never re-check.
+    CGEventFlags flags = CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState);
+    return (NSUInteger)flags & SPHotkeyRelevantModifierMask;
+}
+
+- (BOOL)isTriggerPhysicallyDown {
+    if ([self isModifierOnlyMatchKind:self.targetMatchKind]) {
+        return ([self currentModifierFlags] & self.targetModifierFlag) != 0;
+    }
+    if (CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState,
+                              (CGKeyCode)self.targetKeyCode)) {
+        return YES;
+    }
+    return self.altKeyCode != 0 &&
+           CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState,
+                                 (CGKeyCode)self.altKeyCode);
+}
+
+/// Re-align triggerDown with the trigger key's physical state after a gap
+/// in event coverage: a tap rebuild for a mode switch, a timeout-disable,
+/// or a monitor copy discarded while a live tap exists. A release dropped
+/// in such a gap otherwise leaves the hold session recording until the
+/// user aborts it. Main thread only — mutates the same state as the event
+/// handlers. See SPTriggerResyncActionFor for why only releases heal.
+- (void)resyncTriggerStateAfterEventGap {
+    SPTriggerResyncAction action =
+        SPTriggerResyncActionFor(self.running,
+                                 self.triggerDown,
+                                 [self isTriggerPhysicallyDown],
+                                 [self isModifierOnlyMatchKind:self.targetMatchKind]);
+    switch (action) {
+        case SPTriggerResyncActionNone:
+            return;
+        case SPTriggerResyncActionScheduleRelease:
+            NSLog(@"[Koe] Trigger release lost during event gap — running debounced release");
+            self.triggerDown = NO;
+            [self scheduleModifierRelease];
+            return;
+        case SPTriggerResyncActionReleaseNow:
+            NSLog(@"[Koe] Trigger release lost during event gap — releasing now");
+            self.triggerDown = NO;
+            [self handleTriggerUp];
+            return;
+    }
 }
 
 - (BOOL)handleNSEvent:(NSEvent *)event {
@@ -690,7 +757,18 @@ static CGEventRef hotkeyEventCallback(CGEventTapProxy proxy,
     // (monitor) and the triggerDown dedup reads the late copies as a second
     // tap — starting a session and instantly ending it.
     CFMachPortRef tap = self.eventTap;
-    if (tap && CGEventTapIsEnabled(tap)) return NO;
+    if (tap && CGEventTapIsEnabled(tap)) {
+        // The live tap already saw this keystroke. But if an earlier trigger
+        // event fell into a coverage gap (tap rebuild, timeout-disable),
+        // this otherwise-discarded copy is the earliest signal that
+        // triggerDown may be stale — verify it against physical state.
+        // Harmless for normal duplicates: the states agree and the resync
+        // is a no-op.
+        if ([self isTargetKeyCode:event.keyCode]) {
+            [self resyncTriggerStateAfterEventGap];
+        }
+        return NO;
+    }
 
     if (event.type == NSEventTypeFlagsChanged) {
         NSUInteger flags = event.modifierFlags;

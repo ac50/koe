@@ -3,6 +3,7 @@
 #import <objc/runtime.h>
 #import "SPHotkeyMonitor.h"
 #import "SPSessionStatePolicy.h"
+#import "SPTriggerResyncPolicy.h"
 
 @interface SPAppDelegateSessionStateTestProxy : NSObject
 @property (nonatomic, copy) NSString *sessionState;
@@ -131,7 +132,9 @@
 - (void)scheduleModifierRelease;
 - (void)setRunning:(BOOL)running;
 - (void)setTriggerDown:(BOOL)triggerDown;
+- (BOOL)triggerDown;
 - (NSUInteger)currentModifierFlags;
+- (void)resyncTriggerStateAfterEventGap;
 @end
 
 static NSUInteger SPStubbedCurrentModifierFlags = 0;
@@ -438,6 +441,94 @@ static void SPInstallCurrentModifierFlagsStub(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         XCTAssertEqual(delegate.holdStartCount, 1);
         XCTAssertEqual(delegate.holdEndCount, 1);
+        [expectation fulfill];
+    });
+
+    [self waitForExpectations:@[expectation] timeout:1.0];
+}
+
+#pragma mark - Trigger resync after event gaps
+
+- (void)testResyncPolicyReleasesWhenTriggerStuckAfterLostRelease {
+    XCTAssertEqual(SPTriggerResyncActionFor(YES, YES, NO, YES),
+                   SPTriggerResyncActionScheduleRelease);
+    XCTAssertEqual(SPTriggerResyncActionFor(YES, YES, NO, NO),
+                   SPTriggerResyncActionReleaseNow);
+}
+
+- (void)testResyncPolicyKeepsHoldWhileTriggerPhysicallyDown {
+    XCTAssertEqual(SPTriggerResyncActionFor(YES, YES, YES, YES), SPTriggerResyncActionNone);
+    XCTAssertEqual(SPTriggerResyncActionFor(YES, YES, YES, NO), SPTriggerResyncActionNone);
+}
+
+- (void)testResyncPolicyNeverSynthesizesPress {
+    // A lost keyDown must not conjure a session out of a state poll — a
+    // phantom recording is far worse than asking the user to press again.
+    // Only the release direction self-heals.
+    XCTAssertEqual(SPTriggerResyncActionFor(YES, NO, YES, YES), SPTriggerResyncActionNone);
+    XCTAssertEqual(SPTriggerResyncActionFor(YES, NO, NO, YES), SPTriggerResyncActionNone);
+}
+
+- (void)testResyncPolicyInertWhenMonitorStopped {
+    XCTAssertEqual(SPTriggerResyncActionFor(NO, YES, NO, YES), SPTriggerResyncActionNone);
+    XCTAssertEqual(SPTriggerResyncActionFor(NO, YES, NO, NO), SPTriggerResyncActionNone);
+}
+
+- (void)testResyncHealsHoldStuckAfterReleaseLostInTapGap {
+    // Regression: the trigger-release FlagsChanged can be dropped while the
+    // event tap is being torn down and rebuilt for a mode switch (arming the
+    // ESC cancel key at session start upgrades the listen-only tap to an
+    // active one) — the NSEvent monitor copy is discarded too because the
+    // new tap is already enabled by the time it runs. triggerDown then stays
+    // YES and the hold session records until the user aborts. Resync must
+    // observe the released physical state and run the normal debounced
+    // release path.
+    SPInstallCurrentModifierFlagsStub();
+
+    SPHotkeyMonitorTestDelegate *delegate = [SPHotkeyMonitorTestDelegate new];
+    SPHotkeyMonitor *monitor = [[SPHotkeyMonitor alloc] initWithDelegate:delegate];
+    [monitor setRunning:YES];
+    monitor.triggerMode = SPHotkeyTriggerModeHold;
+    SPStubbedCurrentModifierFlags = monitor.targetModifierFlag;
+
+    [monitor setTriggerDown:YES];
+    [monitor handleTriggerDown];
+    [monitor holdTimerFired];
+
+    // Key physically released, but the release event never arrived.
+    SPStubbedCurrentModifierFlags = 0;
+    [monitor resyncTriggerStateAfterEventGap];
+
+    XCTestExpectation *expectation = [self expectationWithDescription:@"resync release fires"];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        XCTAssertEqual(delegate.holdStartCount, 1);
+        XCTAssertEqual(delegate.holdEndCount, 1);
+        [expectation fulfill];
+    });
+
+    [self waitForExpectations:@[expectation] timeout:1.0];
+}
+
+- (void)testResyncLeavesActiveHoldAloneWhileKeyStillDown {
+    SPInstallCurrentModifierFlagsStub();
+
+    SPHotkeyMonitorTestDelegate *delegate = [SPHotkeyMonitorTestDelegate new];
+    SPHotkeyMonitor *monitor = [[SPHotkeyMonitor alloc] initWithDelegate:delegate];
+    [monitor setRunning:YES];
+    monitor.triggerMode = SPHotkeyTriggerModeHold;
+    SPStubbedCurrentModifierFlags = monitor.targetModifierFlag;
+
+    [monitor setTriggerDown:YES];
+    [monitor handleTriggerDown];
+    [monitor holdTimerFired];
+
+    [monitor resyncTriggerStateAfterEventGap];
+
+    XCTestExpectation *expectation = [self expectationWithDescription:@"no spurious release"];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        XCTAssertEqual(delegate.holdStartCount, 1);
+        XCTAssertEqual(delegate.holdEndCount, 0);
+        XCTAssertTrue(monitor.triggerDown);
         [expectation fulfill];
     });
 

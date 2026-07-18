@@ -114,6 +114,7 @@ targets:
       - path: Koe/AppDelegate/SPAppDelegateLogicTests.m
       - path: Koe/AppDelegate/SPSessionStatePolicy.m
       - path: Koe/Hotkey/SPHotkeyMonitor.m
+      - path: Koe/Hotkey/SPTriggerResyncPolicy.m
       - path: Koe/History/SPHistoryManager.m
       - path: Koe/History/SPHistoryManagerTests.m
       - path: Koe/Clipboard/SPClipboardManager.m
