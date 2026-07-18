@@ -375,7 +375,18 @@ fn build_register_params(cdid: &str) -> Vec<(&'static str, String)> {
     ]
 }
 
-async fn register_device(http: &reqwest::Client) -> Result<DeviceCredentials> {
+/// Map a reqwest error to AsrError, surfacing timeouts explicitly —
+/// reqwest's Display hides the timeout cause in the error source chain,
+/// and the UI layer routes on the "timed out" substring.
+fn http_error(context: &str, e: &reqwest::Error) -> AsrError {
+    if e.is_timeout() {
+        AsrError::Connection(format!("{context} timed out"))
+    } else {
+        AsrError::Connection(format!("{context}: {e}"))
+    }
+}
+
+async fn register_device(http: &reqwest::Client, register_url: &str) -> Result<DeviceCredentials> {
     let cdid = generate_cdid();
     let openudid = generate_openudid();
     let clientudid = generate_clientudid();
@@ -386,19 +397,19 @@ async fn register_device(http: &reqwest::Client) -> Result<DeviceCredentials> {
     log::info!("[DoubaoIME] Registering device...");
 
     let resp = http
-        .post(REGISTER_URL)
+        .post(register_url)
         .header("User-Agent", USER_AGENT)
         .query(&params)
         .json(&body)
         .send()
         .await
-        .map_err(|e| AsrError::Connection(format!("device register request: {e}")))?;
+        .map_err(|e| http_error("device register request", &e))?;
 
     let status = resp.status();
     let resp_text = resp
         .text()
         .await
-        .map_err(|e| AsrError::Connection(format!("device register read body: {e}")))?;
+        .map_err(|e| http_error("device register read body", &e))?;
 
     if !status.is_success() {
         return Err(AsrError::Connection(format!(
@@ -442,7 +453,12 @@ async fn register_device(http: &reqwest::Client) -> Result<DeviceCredentials> {
     })
 }
 
-async fn get_asr_token(http: &reqwest::Client, device_id: &str, cdid: &str) -> Result<String> {
+async fn get_asr_token(
+    http: &reqwest::Client,
+    settings_url: &str,
+    device_id: &str,
+    cdid: &str,
+) -> Result<String> {
     use md5::{Digest, Md5};
 
     let body_str = "body=null";
@@ -475,20 +491,20 @@ async fn get_asr_token(http: &reqwest::Client, device_id: &str, cdid: &str) -> R
     log::info!("[DoubaoIME] Fetching ASR token...");
 
     let resp = http
-        .post(SETTINGS_URL)
+        .post(settings_url)
         .header("User-Agent", USER_AGENT)
         .header("x-ss-stub", &x_ss_stub)
         .query(&params)
         .body(body_str)
         .send()
         .await
-        .map_err(|e| AsrError::Connection(format!("settings request: {e}")))?;
+        .map_err(|e| http_error("settings request", &e))?;
 
     let status = resp.status();
     let resp_text = resp
         .text()
         .await
-        .map_err(|e| AsrError::Connection(format!("settings read body: {e}")))?;
+        .map_err(|e| http_error("settings read body", &e))?;
 
     if !status.is_success() {
         return Err(AsrError::Connection(format!(
@@ -512,16 +528,30 @@ async fn get_asr_token(http: &reqwest::Client, device_id: &str, cdid: &str) -> R
     Ok(token)
 }
 
-async fn ensure_credentials(credential_path: &Path) -> Result<DeviceCredentials> {
-    let http = reqwest::Client::new();
-    let mut creds = if let Some(creds) = load_credentials(credential_path) {
-        if !creds.device_id.is_empty() {
+async fn ensure_credentials(
+    credential_path: &Path,
+    register_url: &str,
+    settings_url: &str,
+    http_timeout: Duration,
+) -> Result<DeviceCredentials> {
+    // Bound every registration/settings request: these run before the
+    // WS connect-timeout wrapper, so without their own timeout a stalled
+    // endpoint would hang the session silently and forever.
+    let http = reqwest::Client::builder()
+        .timeout(http_timeout)
+        .build()
+        .map_err(|e| AsrError::Connection(format!("build HTTP client: {e}")))?;
+    let existing = load_credentials(credential_path).filter(|c| !c.device_id.is_empty());
+    let mut creds = match existing {
+        Some(creds) => creds,
+        None => {
+            let creds = register_device(&http, register_url).await?;
+            // Persist the identity immediately: if the token fetch below
+            // fails, a retry must reuse this device instead of burning a
+            // fresh identity per attempt.
+            save_credentials(credential_path, &creds)?;
             creds
-        } else {
-            register_device(&http).await?
         }
-    } else {
-        register_device(&http).await?
     };
 
     if !should_refresh_token(&creds) {
@@ -538,7 +568,7 @@ async fn ensure_credentials(credential_path: &Path) -> Result<DeviceCredentials>
         creds.device_id
     );
 
-    match get_asr_token(&http, &creds.device_id, &creds.cdid).await {
+    match get_asr_token(&http, settings_url, &creds.device_id, &creds.cdid).await {
         Ok(token) => {
             creds.token = token;
             creds.token_updated_at_ms = unix_timestamp_ms();
@@ -751,6 +781,90 @@ impl DoubaoImeProvider {
 
         Ok(msg)
     }
+
+    /// StartTask/StartSession exchange over the already-connected WebSocket.
+    /// Each response wait is bounded by `connect_timeout` — the server side
+    /// keeps a half-started task alive if we simply stop waiting, so callers
+    /// must close the socket when this fails.
+    async fn perform_handshake(&mut self, connect_timeout: Duration) -> Result<()> {
+        // StartTask
+        let start_task = proto::encode_asr_request(
+            &self.token,
+            "ASR",
+            "StartTask",
+            "",
+            &[],
+            &self.request_id,
+            None,
+        );
+        self.send_protobuf(start_task).await?;
+
+        let resp = timeout(connect_timeout, self.recv_response())
+            .await
+            .map_err(|_| {
+                log::error!(
+                    "[DoubaoIME] StartTask response timed out after {}ms",
+                    connect_timeout.as_millis()
+                );
+                AsrError::Connection(format!(
+                    "StartTask response timed out after {}ms",
+                    connect_timeout.as_millis()
+                ))
+            })??;
+        if resp.message_type == "TaskFailed" {
+            log::error!(
+                "[DoubaoIME] StartTask failed: status_code={}, message={:?}",
+                resp.status_code,
+                resp.status_message
+            );
+            return Err(AsrError::Connection(format!(
+                "StartTask failed (code={}): {}",
+                resp.status_code, resp.status_message
+            )));
+        }
+        log::info!("[DoubaoIME] TaskStarted");
+
+        // StartSession
+        let session_config =
+            build_session_config(&self.device_id, self.asr_config.as_ref().unwrap());
+        let start_session = proto::encode_asr_request(
+            &self.token,
+            "ASR",
+            "StartSession",
+            &session_config,
+            &[],
+            &self.request_id,
+            None,
+        );
+        self.send_protobuf(start_session).await?;
+
+        let resp = timeout(connect_timeout, self.recv_response())
+            .await
+            .map_err(|_| {
+                log::error!(
+                    "[DoubaoIME] StartSession response timed out after {}ms",
+                    connect_timeout.as_millis()
+                );
+                AsrError::Connection(format!(
+                    "StartSession response timed out after {}ms",
+                    connect_timeout.as_millis()
+                ))
+            })??;
+        if resp.message_type == "SessionFailed" {
+            log::error!(
+                "[DoubaoIME] StartSession failed: status_code={}, message={:?}",
+                resp.status_code,
+                resp.status_message
+            );
+            return Err(AsrError::Connection(format!(
+                "StartSession failed (code={}): {}",
+                resp.status_code, resp.status_message
+            )));
+        }
+        log::info!("[DoubaoIME] SessionStarted");
+
+        Ok(())
+    }
 }
 
 impl Default for DoubaoImeProvider {
@@ -778,8 +892,30 @@ impl AsrProvider for DoubaoImeProvider {
                     .join("doubaoime_credentials.json")
             });
 
+        // Endpoint overrides: config.url replaces the WS endpoint when set
+        // (the factory passes an empty url for doubaoime); register_url /
+        // settings_url mirror the credential_path custom_headers convention.
+        let register_url = config
+            .custom_headers
+            .get("register_url")
+            .filter(|u| !u.is_empty())
+            .map(String::as_str)
+            .unwrap_or(REGISTER_URL);
+        let settings_url = config
+            .custom_headers
+            .get("settings_url")
+            .filter(|u| !u.is_empty())
+            .map(String::as_str)
+            .unwrap_or(SETTINGS_URL);
+
         // Ensure we have valid credentials
-        let creds = ensure_credentials(&credential_path).await?;
+        let creds = ensure_credentials(
+            &credential_path,
+            register_url,
+            settings_url,
+            connect_timeout,
+        )
+        .await?;
         self.token = creds.token.clone();
         self.device_id = creds.device_id.clone();
 
@@ -796,7 +932,12 @@ impl AsrProvider for DoubaoImeProvider {
         self.session_finished = false;
 
         // Connect WebSocket
-        let ws_url = format!("{WEBSOCKET_URL}?aid={AID}&device_id={}", self.device_id);
+        let ws_endpoint = if config.url.is_empty() {
+            WEBSOCKET_URL
+        } else {
+            config.url.as_str()
+        };
+        let ws_url = format!("{ws_endpoint}?aid={AID}&device_id={}", self.device_id);
         log::info!(
             "[DoubaoIME] Connecting to WebSocket: {}",
             ws_url.split('?').next().unwrap_or(&ws_url)
@@ -850,59 +991,13 @@ impl AsrProvider for DoubaoImeProvider {
         self.ws = Some(ws_stream);
         log::info!("[DoubaoIME] WebSocket connected");
 
-        // StartTask
-        let start_task = proto::encode_asr_request(
-            &self.token,
-            "ASR",
-            "StartTask",
-            "",
-            &[],
-            &self.request_id,
-            None,
-        );
-        self.send_protobuf(start_task).await?;
-
-        let resp = self.recv_response().await?;
-        if resp.message_type == "TaskFailed" {
-            log::error!(
-                "[DoubaoIME] StartTask failed: status_code={}, message={:?}",
-                resp.status_code,
-                resp.status_message
-            );
-            return Err(AsrError::Connection(format!(
-                "StartTask failed (code={}): {}",
-                resp.status_code, resp.status_message
-            )));
+        if let Err(e) = self.perform_handshake(connect_timeout).await {
+            // Close the socket properly so the server can release any
+            // half-started task/session instead of holding it against the
+            // concurrency quota until its own TTL expires.
+            let _ = self.close().await;
+            return Err(e);
         }
-        log::info!("[DoubaoIME] TaskStarted");
-
-        // StartSession
-        let session_config =
-            build_session_config(&self.device_id, self.asr_config.as_ref().unwrap());
-        let start_session = proto::encode_asr_request(
-            &self.token,
-            "ASR",
-            "StartSession",
-            &session_config,
-            &[],
-            &self.request_id,
-            None,
-        );
-        self.send_protobuf(start_session).await?;
-
-        let resp = self.recv_response().await?;
-        if resp.message_type == "SessionFailed" {
-            log::error!(
-                "[DoubaoIME] StartSession failed: status_code={}, message={:?}",
-                resp.status_code,
-                resp.status_message
-            );
-            return Err(AsrError::Connection(format!(
-                "StartSession failed (code={}): {}",
-                resp.status_code, resp.status_message
-            )));
-        }
-        log::info!("[DoubaoIME] SessionStarted");
 
         Ok(())
     }
@@ -1161,5 +1256,324 @@ impl AsrProvider for DoubaoImeProvider {
         self.session_finished = true;
         log::debug!("[DoubaoIME] Connection closed");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Minimal HTTP/1.1 mock: reads each request fully (headers +
+    /// Content-Length body), counts it, and replies with a fixed response.
+    async fn serve_http(
+        listener: TcpListener,
+        status_line: &'static str,
+        body: &'static str,
+        hits: Arc<AtomicUsize>,
+    ) {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            hits.fetch_add(1, Ordering::SeqCst);
+            let mut buf = vec![0u8; 65536];
+            let mut read_total = 0;
+            loop {
+                match stream.read(&mut buf[read_total..]).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        read_total += n;
+                        let text = String::from_utf8_lossy(&buf[..read_total]);
+                        if let Some(header_end) = text.find("\r\n\r\n") {
+                            let content_length = text
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                                })
+                                .unwrap_or(0);
+                            if read_total >= header_end + 4 + content_length {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let resp = format!(
+                "{status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    }
+
+    /// Minimal AsrResponse protobuf encoder for mock-server replies
+    /// (mirror of the wire format `proto::decode_asr_response` reads).
+    fn encode_response(message_type: &str, status_code: i32, status_message: &str) -> Vec<u8> {
+        fn varint(buf: &mut Vec<u8>, mut val: u64) {
+            loop {
+                let byte = (val & 0x7F) as u8;
+                val >>= 7;
+                if val == 0 {
+                    buf.push(byte);
+                    break;
+                }
+                buf.push(byte | 0x80);
+            }
+        }
+        fn str_field(buf: &mut Vec<u8>, field: u32, s: &str) {
+            varint(buf, ((field as u64) << 3) | 2);
+            varint(buf, s.len() as u64);
+            buf.extend_from_slice(s.as_bytes());
+        }
+        let mut buf = Vec::new();
+        str_field(&mut buf, 4, message_type);
+        varint(&mut buf, (5 << 3) as u64);
+        varint(&mut buf, status_code as u64);
+        str_field(&mut buf, 6, status_message);
+        buf
+    }
+
+    fn test_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("koe-doubaoime-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Seed a credentials file with a fresh token so ensure_credentials
+    /// makes no HTTP calls at all.
+    fn seed_fresh_credentials(path: &Path) {
+        let creds = DeviceCredentials {
+            device_id: "7777".into(),
+            install_id: "1".into(),
+            cdid: "cdid".into(),
+            openudid: "openudid".into(),
+            clientudid: "clientudid".into(),
+            token: "test-token".into(),
+            token_updated_at_ms: unix_timestamp_ms(),
+        };
+        save_credentials(path, &creds).unwrap();
+    }
+
+    fn test_config(ws_url: &str, credential_path: &Path, connect_timeout_ms: u64) -> AsrConfig {
+        let mut custom_headers = HashMap::new();
+        custom_headers.insert(
+            "credential_path".to_string(),
+            credential_path.to_string_lossy().into_owned(),
+        );
+        AsrConfig {
+            url: ws_url.to_string(),
+            connect_timeout_ms,
+            custom_headers,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn handshake_wait_is_bounded_when_server_stays_silent() {
+        // Regression: recv_response had no timeout, so a server that accepts
+        // the WS upgrade but never answers StartTask wedged the session task
+        // forever (and retries stacked more wedged connections).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            // Read frames, never reply.
+            while let Some(msg) = ws.next().await {
+                if msg.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let cred = test_dir().join("creds.json");
+        seed_fresh_credentials(&cred);
+        let config = test_config(&format!("ws://{addr}/ws"), &cred, 300);
+
+        let mut provider = DoubaoImeProvider::new();
+        let result = timeout(Duration::from_secs(5), provider.connect(&config)).await;
+
+        let err = result
+            .expect("connect() must return within the timeout bound instead of waiting forever")
+            .expect_err("connect() must fail when the server never answers the handshake");
+        let msg = err.to_string().to_lowercase();
+        assert!(
+            msg.contains("timed out"),
+            "error should mention the timeout (so the UI maps it correctly), got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn handshake_failure_sends_close_frame() {
+        // Regression: when the server rejected StartSession (e.g. quota error
+        // 40200011), connect() returned Err and the socket was raw-dropped
+        // with no WS close frame, leaving the server-side connection to
+        // linger against the concurrency quota.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (close_tx, mut close_rx) = tokio::sync::mpsc::channel::<bool>(1);
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            // StartTask -> TaskStarted
+            let _ = ws.next().await;
+            ws.send(Message::Binary(encode_response("TaskStarted", 0, "")))
+                .await
+                .unwrap();
+            // StartSession -> SessionFailed (quota exceeded)
+            let _ = ws.next().await;
+            ws.send(Message::Binary(encode_response(
+                "SessionFailed",
+                40200011,
+                "concurrency quota exceeded",
+            )))
+            .await
+            .unwrap();
+            // Watch for a proper close frame (vs. raw TCP teardown).
+            while let Some(msg) = ws.next().await {
+                match msg {
+                    Ok(Message::Close(_)) => {
+                        let _ = close_tx.send(true).await;
+                        return;
+                    }
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+            }
+            let _ = close_tx.send(false).await;
+        });
+
+        let cred = test_dir().join("creds.json");
+        seed_fresh_credentials(&cred);
+        let config = test_config(&format!("ws://{addr}/ws"), &cred, 2000);
+
+        let mut provider = DoubaoImeProvider::new();
+        let err = timeout(Duration::from_secs(5), provider.connect(&config))
+            .await
+            .expect("connect() must not hang")
+            .expect_err("connect() must fail on SessionFailed");
+        assert!(
+            err.to_string()
+                .contains("StartSession failed (code=40200011)"),
+            "unexpected error: {err}"
+        );
+
+        let got_close = timeout(Duration::from_secs(2), close_rx.recv())
+            .await
+            .expect("server must observe a close frame after the failed handshake")
+            .unwrap_or(false);
+        assert!(
+            got_close,
+            "client must send a WS close frame when the handshake fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn registration_http_wait_is_bounded_when_server_stalls() {
+        // Regression: ensure_credentials used a reqwest client with no
+        // timeout, outside the connect-timeout wrapper — a stalled
+        // registration endpoint hung the whole session silently and forever.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            // Accept connections and hold them open without ever responding.
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        // Credential file does not exist -> forces device registration.
+        let cred = test_dir().join("creds.json");
+        let mut config = test_config("ws://127.0.0.1:1/ws", &cred, 300);
+        config.custom_headers.insert(
+            "register_url".to_string(),
+            format!("http://{addr}/register"),
+        );
+        config.custom_headers.insert(
+            "settings_url".to_string(),
+            format!("http://{addr}/settings"),
+        );
+
+        let mut provider = DoubaoImeProvider::new();
+        let result = timeout(Duration::from_secs(5), provider.connect(&config)).await;
+
+        let err = result
+            .expect("connect() must fail fast when the registration endpoint stalls")
+            .expect_err("connect() must fail when registration cannot complete");
+        let msg = err.to_string().to_lowercase();
+        assert!(
+            msg.contains("timed out"),
+            "error should mention the timeout (so the UI maps it correctly), got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn registration_survives_a_failed_token_fetch() {
+        // Regression: credentials were only persisted after a successful
+        // token fetch — register-OK + token-fail saved nothing, so every
+        // retry burned a brand-new device identity.
+        let register_hits = Arc::new(AtomicUsize::new(0));
+        let reg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reg_addr = reg_listener.local_addr().unwrap();
+        tokio::spawn(serve_http(
+            reg_listener,
+            "HTTP/1.1 200 OK",
+            r#"{"device_id": 111222333, "install_id": 444}"#,
+            register_hits.clone(),
+        ));
+
+        let settings_hits = Arc::new(AtomicUsize::new(0));
+        let set_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let set_addr = set_listener.local_addr().unwrap();
+        tokio::spawn(serve_http(
+            set_listener,
+            "HTTP/1.1 500 Internal Server Error",
+            "{}",
+            settings_hits.clone(),
+        ));
+
+        // Credential file does not exist -> first attempt registers.
+        let cred = test_dir().join("creds.json");
+        let mut config = test_config("ws://127.0.0.1:1/ws", &cred, 2000);
+        config.custom_headers.insert(
+            "register_url".to_string(),
+            format!("http://{reg_addr}/register"),
+        );
+        config.custom_headers.insert(
+            "settings_url".to_string(),
+            format!("http://{set_addr}/settings"),
+        );
+
+        let mut provider = DoubaoImeProvider::new();
+        let err = timeout(Duration::from_secs(5), provider.connect(&config))
+            .await
+            .expect("connect() must not hang")
+            .expect_err("connect() must fail when the token fetch fails");
+        assert!(
+            err.to_string().contains("settings"),
+            "unexpected error: {err}"
+        );
+
+        // The freshly registered identity must survive the failed token fetch.
+        let saved = load_credentials(&cred)
+            .expect("credentials must be persisted right after registration");
+        assert_eq!(saved.device_id, "111222333");
+
+        // A retry must reuse that identity instead of registering a new one.
+        let mut provider = DoubaoImeProvider::new();
+        let _ = timeout(Duration::from_secs(5), provider.connect(&config))
+            .await
+            .expect("connect() must not hang");
+        assert_eq!(
+            register_hits.load(Ordering::SeqCst),
+            1,
+            "retry must not re-register a fresh device identity"
+        );
     }
 }

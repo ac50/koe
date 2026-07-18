@@ -861,6 +861,10 @@ async fn run_session(
     log::info!("[{session_id}] Using ASR provider: {asr_provider}");
     if let Err(e) = asr.connect(&asr_config).await {
         log::error!("[{session_id}] ASR connection failed: {e}");
+        // Tear the transport down cleanly: a failed connect may still have
+        // an established socket (e.g. handshake rejection), and raw-dropping
+        // it leaves server-side state to expire on its own TTL.
+        let _ = asr.close().await;
         invoke_session_error(session_token, &e.to_string());
         invoke_state_changed(session_token, "failed");
         cleanup_session(&session_arc);
@@ -2427,5 +2431,71 @@ mod tests {
         );
 
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    // ── connect-failure transport teardown ──────────────────────────────
+
+    /// Provider whose connect() always fails, recording whether close() ran.
+    struct FailingConnectProvider {
+        close_called: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl AsrProvider for FailingConnectProvider {
+        async fn connect(&mut self, _config: &AsrConfig) -> koe_asr::error::Result<()> {
+            Err(AsrError::Connection(
+                "StartSession failed (code=40200011): concurrency quota exceeded".into(),
+            ))
+        }
+        async fn send_audio(&mut self, _frame: &[u8]) -> koe_asr::error::Result<()> {
+            Ok(())
+        }
+        async fn finish_input(&mut self) -> koe_asr::error::Result<()> {
+            Ok(())
+        }
+        async fn next_event(&mut self) -> koe_asr::error::Result<AsrEvent> {
+            Ok(AsrEvent::Closed(None))
+        }
+        async fn close(&mut self) -> koe_asr::error::Result<()> {
+            self.close_called.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_failure_still_closes_the_asr_transport() {
+        // Regression: the connect-error path returned without asr.close(),
+        // raw-dropping a possibly half-established connection (no WS close
+        // frame), which left server-side session slots to expire on their
+        // own TTL.
+        let close_called = Arc::new(AtomicBool::new(false));
+        let (_audio_tx, audio_rx) = mpsc::channel::<Vec<u8>>(4);
+
+        run_session(
+            Arc::new(Mutex::new(None)),
+            "test-connect-failure".into(),
+            0,
+            SPSessionMode::Hold,
+            audio_rx,
+            AsrConfig::default(),
+            "mock".into(),
+            Box::new(FailingConnectProvider {
+                close_called: close_called.clone(),
+            }),
+            config::LlmSection::default(),
+            Client::new(),
+            Arc::new(Mutex::new(LlmWarmupState::default())),
+            Vec::new(),
+            0,
+            String::new(),
+            String::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+
+        assert!(
+            close_called.load(Ordering::SeqCst),
+            "run_session must close the ASR transport after a failed connect"
+        );
     }
 }
