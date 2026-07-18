@@ -55,6 +55,9 @@ struct LlmWarmupState {
 struct Core {
     runtime: Runtime,
     audio_tx: Option<mpsc::Sender<Vec<u8>>>,
+    /// Handle of the most recent run_session task, so sp_core_destroy can
+    /// wait (bounded) for its ASR close handshake instead of aborting it.
+    session_task: Option<tokio::task::JoinHandle<()>>,
     session: Arc<Mutex<Option<Session>>>,
     cancelled: Arc<AtomicBool>,
     config: Config,
@@ -137,6 +140,7 @@ pub unsafe extern "C" fn sp_core_create(config_path: *const c_char) -> i32 {
     let core = Core {
         runtime,
         audio_tx: None,
+        session_task: None,
         session: Arc::new(Mutex::new(None)),
         cancelled: Arc::new(AtomicBool::new(false)),
         config: cfg,
@@ -155,12 +159,60 @@ pub unsafe extern "C" fn sp_core_create(config_path: *const c_char) -> i32 {
     0
 }
 
+/// How long sp_core_destroy waits for an in-flight session to close its ASR
+/// connection before force-dropping the runtime. The cancel path (finish +
+/// close frame) normally completes in well under a second; the bound only
+/// matters when the task is wedged on an unresponsive server.
+const SESSION_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
 /// Shut down the core and release all resources.
 #[no_mangle]
 pub extern "C" fn sp_core_destroy() {
     log::info!("sp_core_destroy called");
-    let mut global = CORE.lock().unwrap();
-    *global = None;
+    let core = CORE.lock().unwrap().take();
+    if let Some(core) = core {
+        let Core {
+            runtime,
+            cancelled,
+            audio_tx,
+            session_task,
+            ..
+        } = core;
+        shutdown_with_grace(
+            runtime,
+            &cancelled,
+            audio_tx,
+            session_task,
+            SESSION_SHUTDOWN_GRACE,
+        );
+    }
+}
+
+/// Tear down the runtime while giving the in-flight session task a bounded
+/// window to finish its cleanup (ASR finish + WebSocket close frame).
+/// Dropping the runtime outright aborts the task at its current await point,
+/// stranding the server-side ASR session — it keeps occupying a slot of the
+/// provider's concurrency quota until the server times it out.
+fn shutdown_with_grace(
+    runtime: Runtime,
+    cancelled: &AtomicBool,
+    audio_tx: Option<mpsc::Sender<Vec<u8>>>,
+    session_task: Option<tokio::task::JoinHandle<()>>,
+    grace: Duration,
+) {
+    // Same signal pair as sp_core_session_cancel: abort without output, and
+    // close the audio channel so the session task unblocks.
+    cancelled.store(true, Ordering::SeqCst);
+    drop(audio_tx);
+    if let Some(task) = session_task {
+        if runtime
+            .block_on(async { timeout(grace, task).await })
+            .is_err()
+        {
+            log::warn!("session task did not settle within shutdown grace period");
+        }
+    }
+    runtime.shutdown_timeout(Duration::from_millis(500));
 }
 
 /// Register callbacks from the Obj-C side.
@@ -321,8 +373,9 @@ pub extern "C" fn sp_core_session_begin(context: SPSessionContext) -> i32 {
         llm_warmup_state.clone(),
     );
 
-    // Spawn the session task
-    core.runtime.spawn(async move {
+    // Spawn the session task, keeping its handle so sp_core_destroy can wait
+    // for the ASR close handshake instead of aborting it mid-await.
+    let session_task = core.runtime.spawn(async move {
         run_session(
             session_arc,
             session_id,
@@ -343,6 +396,7 @@ pub extern "C" fn sp_core_session_begin(context: SPSessionContext) -> i32 {
         )
         .await;
     });
+    core.session_task = Some(session_task);
 
     0
 }
@@ -2314,5 +2368,64 @@ mod tests {
 
         let error = validate_prompt_templates(&templates).unwrap_err();
         assert!(error.contains("non-empty prompt"));
+    }
+
+    // ── graceful core shutdown ──────────────────────────────────────────
+
+    #[test]
+    fn shutdown_with_grace_lets_inflight_session_finish_cleanup() {
+        // Regression: sp_core_destroy dropped the runtime outright, aborting
+        // run_session at its current await point — the ASR connection never
+        // sent FinishSession/Close, and the stranded server-side session kept
+        // counting against the provider's concurrency quota (observed in the
+        // field as StartSession 40200011 "concurrency quota exceeded" once
+        // enough slots leaked).
+        let runtime = Runtime::new().unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cleanup_finished = Arc::new(AtomicBool::new(false));
+        let (audio_tx, mut audio_rx) = mpsc::channel::<Vec<u8>>(4);
+        let task = {
+            let cleanup_finished = cleanup_finished.clone();
+            runtime.spawn(async move {
+                // Mimic run_session's shape: drain audio until the channel
+                // closes, then run async cleanup (the ASR close handshake).
+                while audio_rx.recv().await.is_some() {}
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                cleanup_finished.store(true, Ordering::SeqCst);
+            })
+        };
+
+        shutdown_with_grace(
+            runtime,
+            &cancelled,
+            Some(audio_tx),
+            Some(task),
+            Duration::from_secs(2),
+        );
+
+        assert!(cancelled.load(Ordering::SeqCst));
+        assert!(cleanup_finished.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn shutdown_with_grace_gives_up_on_a_wedged_session() {
+        // A task stuck in an unbounded await must not stall quit forever —
+        // the grace period is a bound, not a promise.
+        let runtime = Runtime::new().unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let task = runtime.spawn(async {
+            std::future::pending::<()>().await;
+        });
+
+        let start = Instant::now();
+        shutdown_with_grace(
+            runtime,
+            &cancelled,
+            None,
+            Some(task),
+            Duration::from_millis(100),
+        );
+
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 }
