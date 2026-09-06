@@ -5,7 +5,6 @@ pub struct TranscriptAggregator {
     definite_text: String,
     final_text: String,
     has_final: bool,
-    has_definite: bool,
     interim_history: Vec<String>,
 }
 
@@ -16,7 +15,6 @@ impl TranscriptAggregator {
             definite_text: String::new(),
             final_text: String::new(),
             has_final: false,
-            has_definite: false,
             interim_history: Vec::new(),
         }
     }
@@ -39,35 +37,66 @@ impl TranscriptAggregator {
         }
     }
 
-    /// Live preview that combines committed final text with the in-progress
-    /// interim. After a pause, providers like DoubaoIME emit `Interim` events
-    /// containing only the new segment, so showing `interim_text` alone would
-    /// hide previously-finalized sentences. Merge them with the same
-    /// overlap-trimming logic used for final segments.
+    /// Live preview that combines the committed text view with the
+    /// in-progress interim. After a pause, providers like DoubaoIME emit
+    /// `Interim` events containing only the new segment, so showing
+    /// `interim_text` alone would hide previously-finalized sentences. Merge
+    /// them with the same overlap-trimming logic used for final segments.
     pub fn live_preview(&self) -> String {
-        if self.final_text.is_empty() {
+        let committed_text = self.committed_text();
+
+        if committed_text.is_empty() {
             return self.interim_text.clone();
         }
         if self.interim_text.is_empty() {
-            return self.final_text.clone();
+            return committed_text;
         }
-        if self.interim_text.starts_with(&self.final_text) {
+        if self.interim_text.starts_with(&committed_text) {
             return self.interim_text.clone();
         }
-        if self.final_text.starts_with(&self.interim_text) {
-            return self.final_text.clone();
+        if committed_text.starts_with(&self.interim_text) {
+            return committed_text;
         }
-        let overlap = longest_overlap(&self.final_text, &self.interim_text);
-        let mut out = self.final_text.clone();
+        let overlap = longest_overlap(&committed_text, &self.interim_text);
+        let mut out = committed_text;
         out.push_str(&self.interim_text[overlap..]);
         out
     }
 
+    /// Committed text view: the third-pass `final_text` extended by any
+    /// second-pass `definite_text` that reaches beyond it, merged at read
+    /// time. `final_text` itself is never contaminated by second-pass output:
+    /// second- and third-pass text can differ mid-string, and baking a
+    /// definite into `final_text` would defeat the wholesale-replace path of
+    /// `merge_committed_text` for the next cumulative final, duplicating
+    /// content in the delivered transcript via the overlap fallback.
+    fn committed_text(&self) -> String {
+        if self.final_text.is_empty() {
+            return self.definite_text.clone();
+        }
+        if self.definite_text.is_empty() {
+            return self.final_text.clone();
+        }
+        let mut out = self.final_text.clone();
+        merge_committed_text(&mut out, &self.definite_text);
+        out
+    }
+
     /// Update with a definite result from two-pass recognition.
+    ///
+    /// A definite result is stable enough for preview and delivery purposes
+    /// even if it is not the session's terminal `Final`. It is kept separate
+    /// from `final_text` and merged into the committed view at read time
+    /// (see `committed_text`) so later confirmed segments are not hidden
+    /// behind an earlier final segment.
     pub fn update_definite(&mut self, text: &str) {
         if !text.is_empty() {
-            self.has_definite = true;
             self.definite_text = text.to_string();
+            if !self.has_final {
+                // The definite supersedes the interim it confirms; the next
+                // segment's interim re-arrives immediately.
+                self.interim_text.clear();
+            }
             log::info!("definite segment confirmed: {} chars", text.len());
         }
     }
@@ -84,34 +113,23 @@ impl TranscriptAggregator {
         if text.is_empty() {
             return;
         }
-        if self.final_text.is_empty() {
-            self.final_text = text.to_string();
-        } else if text.starts_with(&self.final_text) {
-            // New final is a refreshed full transcript of the same utterance.
-            self.final_text = text.to_string();
-        } else if self.final_text.starts_with(text) {
-            // Stale replay of earlier content — ignore.
-            return;
-        } else {
-            // New segment: strip the longest overlap between the existing tail
-            // and the incoming head so we don't duplicate boundary characters.
-            let overlap = longest_overlap(&self.final_text, text);
-            self.final_text.push_str(&text[overlap..]);
-        }
+        merge_committed_text(&mut self.final_text, text);
+        // The final supersedes the definite that preceded it; drop it so a
+        // divergent second-pass leftover cannot distort the committed view.
+        self.definite_text.clear();
         // The segment this interim was tracking is now finalized; clear it so
         // the next segment's live preview starts clean.
         self.interim_text.clear();
     }
 
     /// Get the best available text.
-    /// Priority: final > definite > interim.
-    pub fn best_text(&self) -> &str {
-        if self.has_final && !self.final_text.is_empty() {
-            &self.final_text
-        } else if self.has_definite && !self.definite_text.is_empty() {
-            &self.definite_text
+    /// Priority: committed (final extended by definite) > interim.
+    pub fn best_text(&self) -> String {
+        let committed = self.committed_text();
+        if !committed.is_empty() {
+            committed
         } else {
-            &self.interim_text
+            self.interim_text.clone()
         }
     }
 
@@ -124,16 +142,16 @@ impl TranscriptAggregator {
         !self.interim_text.is_empty()
     }
 
-    /// Text to commit when the session ends. Unlike `best_text`, a pending
-    /// interim tail is merged after the finalized text (same overlap logic
-    /// as `live_preview`) instead of being dropped, so an utterance the live
+    /// Text to deliver when the session ends. Unlike `best_text`, a pending
+    /// interim tail is merged after the committed text (same overlap logic as
+    /// `live_preview`) instead of being dropped, so an utterance the live
     /// preview showed is never lost when the session closes before the
     /// provider finalizes it (e.g. the trigger key was released early).
-    pub fn committed_text(&self) -> String {
+    pub fn deliverable_text(&self) -> String {
         if self.has_final && !self.final_text.is_empty() {
             self.live_preview()
         } else {
-            self.best_text().to_string()
+            self.best_text()
         }
     }
 
@@ -161,6 +179,39 @@ impl Default for TranscriptAggregator {
     }
 }
 
+fn merge_committed_text(committed: &mut String, text: &str) {
+    if committed.is_empty() {
+        *committed = text.to_string();
+    } else if text.starts_with(committed.as_str()) {
+        // New result is a refreshed full transcript of the same utterance.
+        *committed = text.to_string();
+    } else if committed.starts_with(text) {
+        // Stale replay of earlier content — ignore.
+        return;
+    } else {
+        // New segment: strip the longest overlap between the existing tail
+        // and the incoming head so we don't duplicate boundary characters.
+        let overlap = longest_overlap(committed, text);
+        committed.push_str(&text[overlap..]);
+    }
+}
+
+/// Longest k such that `tail.ends_with(&head[..k])`, aligned to char boundaries.
+fn longest_overlap(tail: &str, head: &str) -> usize {
+    let max = tail.len().min(head.len());
+    let mut k = max;
+    while k > 0 {
+        if head.is_char_boundary(k)
+            && tail.is_char_boundary(tail.len() - k)
+            && tail.as_bytes()[tail.len() - k..] == head.as_bytes()[..k]
+        {
+            return k;
+        }
+        k -= 1;
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,42 +236,26 @@ mod tests {
     }
 
     #[test]
-    fn committed_text_keeps_pending_interim_tail() {
+    fn deliverable_text_keeps_pending_interim_tail() {
         // Regression: releasing the trigger key before the provider finalizes
         // the last utterance must not drop it from the committed transcript.
         let mut agg = TranscriptAggregator::new();
         agg.update_final("今天天气不错。");
         agg.update_interim("我们去公园吧");
-        assert_eq!(agg.committed_text(), "今天天气不错。我们去公园吧");
+        assert_eq!(agg.deliverable_text(), "今天天气不错。我们去公园吧");
     }
 
     #[test]
-    fn committed_text_matches_final_when_nothing_pending() {
+    fn deliverable_text_matches_final_when_nothing_pending() {
         let mut agg = TranscriptAggregator::new();
         agg.update_final("完整的句子。");
-        assert_eq!(agg.committed_text(), "完整的句子。");
+        assert_eq!(agg.deliverable_text(), "完整的句子。");
     }
 
     #[test]
-    fn committed_text_falls_back_to_interim_without_final() {
+    fn deliverable_text_falls_back_to_interim_without_final() {
         let mut agg = TranscriptAggregator::new();
         agg.update_interim("只有流式结果");
-        assert_eq!(agg.committed_text(), "只有流式结果");
+        assert_eq!(agg.deliverable_text(), "只有流式结果");
     }
-}
-
-/// Longest k such that `tail.ends_with(&head[..k])`, aligned to char boundaries.
-fn longest_overlap(tail: &str, head: &str) -> usize {
-    let max = tail.len().min(head.len());
-    let mut k = max;
-    while k > 0 {
-        if head.is_char_boundary(k)
-            && tail.is_char_boundary(tail.len() - k)
-            && tail.as_bytes()[tail.len() - k..] == head.as_bytes()[..k]
-        {
-            return k;
-        }
-        k -= 1;
-    }
-    0
 }

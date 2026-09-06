@@ -7,7 +7,7 @@ A Rust library for streaming ASR (Automatic Speech Recognition) with a unified a
 - **Unified `AsrProvider` trait** — swap providers without changing application logic
 - **Streaming recognition** — receive interim, definite, and final results as audio is processed
 - **Cloud providers** — Volcengine Doubao, Doubao IME (free), Alibaba Qwen
-- **Local providers** — Apple Speech Framework, MLX Whisper (Apple Silicon), Sherpa-ONNX
+- **Local providers** — Apple Speech Framework, MLX Whisper (Apple Silicon), Sherpa-ONNX, WeType (on-device Chinese, pure-Rust)
 - **TranscriptAggregator** — built-in helper to merge streaming events into a single transcript
 - **Hotword support** — boost recognition accuracy for domain-specific vocabulary
 - **Async/await** — built on `tokio` with `async-trait`
@@ -22,6 +22,7 @@ A Rust library for streaming ASR (Automatic Speech Recognition) with a unified a
 | `AppleSpeechProvider` | macOS Speech Framework | `apple-speech` | Local | None |
 | `MlxProvider` | MLX Whisper (Apple Silicon) | `mlx` | Local | None (local model) |
 | `SherpaOnnxProvider` | Sherpa-ONNX | `sherpa-onnx` | Local | None (local model) |
+| `WeTypeOfflineProvider` | WeType `embed_140m` (on-device Chinese, pure-Rust) | `wetype-offline` | Local | None (downloads model) |
 
 ## Installation
 
@@ -113,6 +114,29 @@ async fn main() -> Result<(), koe_asr::AsrError> {
 
 ### Doubao IME (Free, No API Key Required)
 
+> **Compatibility note — the current provider is incompatible with older
+> releases (and vice versa).** The IME backend changed both its
+> authentication and its result format in 2026:
+>
+> - Authentication now uses the fixed app key baked into the official IME
+>   app, registered via `log-klink.zijieapi.com`. The per-install app key
+>   that older versions (≤ v1.0.30) fetched from the `snssdk.com` settings
+>   endpoint has been retired server-side, so those versions can no longer
+>   connect at all.
+> - Under the fixed app key, each `results` array carries **two parallel
+>   tracks**: `results[0]` is the cumulative transcript of the whole session
+>   (re-punctuated across segment boundaries as recognition improves), and
+>   `results[1..]` are per-segment streaming entries tagged with
+>   `extra.seq_id`, used by the official IME for incremental display.
+>   v1.0.31 authenticated with the new key but still parsed the array the
+>   old way — concatenating every entry — which duplicated each utterance
+>   ("你好" came out as "你好，你好"). The current provider reads only
+>   `results[0]` and is written for this two-track format exclusively; there
+>   is no fallback to the old single-track parsing.
+>
+> To inspect the live wire format (it has changed twice now), use the opt-in
+> harness in `tests/doubaoime_debug_test.rs`.
+
 ```rust
 use koe_asr::{AsrConfig, AsrEvent, AsrProvider, DoubaoImeProvider, TranscriptAggregator};
 
@@ -156,6 +180,49 @@ async fn main() -> Result<(), koe_asr::AsrError> {
     Ok(())
 }
 ```
+
+### WeType (On-Device Chinese, Pure-Rust)
+
+Fully local Chinese speech-to-text — a pure-Rust reimplementation of WeChat
+Input Method's on-device `embed_140m` model (a 40-layer pre-norm Transformer
+CTC, reverse-engineered from its XNET blob). No network, no account, and no
+external inference engine — just `ndarray` (matmuls) and `rustfft` (FBank).
+Weights are kept int8-resident (~180 MB RAM) and shared across sessions.
+It emits live interim results via the model's native **KV-cache streaming**,
+then a full-quality final transcript when you stop.
+
+Needs a directory holding `embed140m.koepack` (~135 MB) and
+`dict.decoder.utf8.txt`; `ensure_and_new` downloads and SHA-256-verifies them
+on first use (skips the network if already present).
+
+```rust
+use koe_asr::wetype::WeTypeOfflineProvider;
+use koe_asr::{AsrConfig, AsrProvider};
+
+#[tokio::main]
+async fn main() -> Result<(), koe_asr::AsrError> {
+    let mut asr = WeTypeOfflineProvider::ensure_and_new(
+        "/path/to/model_dir",
+        "https://model.koe.li",            // host serving the two model files
+        |file, done, total| {
+            if let Some(t) = total {
+                eprintln!("{file}: {done}/{t} bytes");
+            }
+        },
+    )
+    .await?;
+
+    asr.connect(&AsrConfig::default()).await?;
+    // asr.send_audio(&pcm16le_mono_16k).await?;  // Interim results stream live
+    asr.finish_input().await?;                    // then a full-quality Final
+    // ... standard next_event loop ...
+    asr.close().await?;
+    Ok(())
+}
+```
+
+Requires the `wetype-offline` feature. Use `WeTypeOfflineProvider::new(dir)`
+directly if you manage the model files yourself.
 
 ## Provider Trait
 
@@ -236,7 +303,7 @@ let config = AsrConfig {
 };
 ```
 
-Local providers (`MlxProvider`, `AppleSpeechProvider`, `SherpaOnnxProvider`) use their own config structs passed to `new()` and ignore `AsrConfig`.
+Local providers (`MlxProvider`, `AppleSpeechProvider`, `SherpaOnnxProvider`, `WeTypeOfflineProvider`) use their own config structs / constructors and ignore `AsrConfig`.
 
 ## TranscriptAggregator
 

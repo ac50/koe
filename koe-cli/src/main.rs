@@ -465,7 +465,7 @@ async fn transcribe(
 
     asr.close().await.ok();
 
-    let result = aggregator.committed_text();
+    let result = aggregator.deliverable_text();
     if result.is_empty() {
         eprintln!("No speech detected.");
     } else {

@@ -2,6 +2,97 @@
 
 All notable user-facing changes to Koe are documented here.
 
+## 1.0.32 - 2026-08-31
+
+### This fork
+
+Synced with upstream v1.0.32 on 2026-09-05. Everything below the next heading is
+upstream's; this build additionally carries:
+
+- **A cancel shortcut, ESC by default.** Press it while a dictation is running to throw the session away without pasting anything. Set `hotkey.cancel_key` to `"esc"` (the default), `"none"` to disable it, a named modifier key, a raw key code, or a combination such as `"command+53"`; a value equal to the trigger key disables cancellation. It is swallowed through the system's hotkey facility for the length of a session — the same mechanism upstream uses for the template digits and the Return accept — so the keyboard listener stays passive for its whole life and the shortcut never sticks around consuming ESC system-wide after a session settles.
+- **The recognized text can stay on the clipboard.** With `paste.copy_result_to_clipboard: true`, an auto-paste no longer restores the previous clipboard afterwards, so the result remains available to paste again, exactly like a template rewrite.
+- **No in-app updater.** The Sparkle auto-update module, its appcasts and the release signing around them are removed, so a build of this fork is never replaced by an upstream release. Updates are installed manually.
+- **Releasing the trigger key early no longer drops the last sentence.** The transcript delivered at the end of a session now includes an interim tail the provider had not finalized yet, instead of discarding whatever the live preview was still showing.
+- **Recording no longer waits forever when a trigger release is lost.** The trigger state is re-synced against the physical key whenever the event stream had a coverage gap, so a release that arrived while no tap was watching cannot leave a session recording indefinitely.
+- **Quitting closes the speech-recognition connection.** Shutdown gives the in-flight session a bounded window to finish its close handshake instead of aborting it mid-await, which used to strand the server-side session until it timed out on its own.
+- **A failed Doubao IME connect can no longer strand a server session.** The handshake waits are bounded by the connect timeout, a failed handshake closes the WebSocket, device registration is bounded and its identity is persisted immediately, and a connect error closes the provider instead of raw-dropping the socket.
+- **The status pill reappears after long uptime.** Its window is rebuilt when it is shown from a hidden state, instead of staying invisible while recognition kept working.
+
+### Fixed
+
+- **Doubao IME no longer types everything twice.** 1.0.31's reconnection fix switched to the official IME app's identity, and under that identity the server reports each result in two parallel tracks — the full transcript so far, plus per-segment entries the IME app uses for its own display. Koe still parsed the reply the old way and joined both tracks together, so saying "你好" pasted "你好，你好". Koe now reads just the full-transcript track. This also handles the server retroactively fixing punctuation across sentence boundaries (an early "你好。" becomes "你好，" once you keep talking), which could have duplicated text a second way. If you use Doubao IME, this update is required: 1.0.30 and earlier can no longer connect at all, and 1.0.31 duplicates every utterance.
+
+## 1.0.31 - 2026-08-29
+
+### Fixed
+
+- **The built-in Doubao IME speech recognizer works again.** It had stopped connecting. Device registration and the token fetch went through ByteDance hosts on the `snssdk.com` domain, which ad/tracking blocklists — and proxy rules like Surge or Clash — reject outright; and even when those hosts were reachable, recognition failed to start because the app key Koe used had been retired on the server. Koe now registers through the same endpoint the current Doubao IME app uses and authenticates with that app's current key, so it connects without needing any blocklist or proxy changes.
+
+### Changed
+
+- **Dictation can now be pasted into a different app than the one you started it in.** Before, if the frontmost app changed between starting dictation and the text being ready — for example, you triggered it from a terminal but wanted the result in a chat box — Koe left the text on the clipboard instead of pasting. It now pastes into whichever app is frontmost when the text is ready. (A leftover paste from an earlier session still cannot fire into a newer one.)
+
+## 1.0.30 - 2026-08-08
+
+### Fixed
+
+- **The phantom key presses at quit are actually fixed this time — root cause found and proven.** Since the earliest releases, Koe's Input Monitoring permission check probed by creating a system event tap and then failed to destroy it properly, leaking one orphaned, enabled tap into WindowServer at every launch **and every time the status-bar menu was opened**. When Koe exited, WindowServer's cleanup of each orphaned tap emitted one synthetic modifier-key event indistinguishable from real hardware input — which other apps' hotkey detectors (dictation tools, screenshot utilities) treated as real presses. Live capture confirmed the mechanism exactly: an instance with four leaked taps emitted four phantom Fn events in the same millisecond at quit, and a build with the corrected teardown emitted none. The probe now invalidates its tap port, so no orphans are ever left behind. (The 1.0.29 change was aimed at the same symptom but at the wrong mechanism; its passive-listener architecture remains, as it is good hygiene regardless.)
+
+## 1.0.29 - 2026-08-08
+
+### Fixed
+
+- **Quitting Koe should no longer trigger phantom key presses in other apps.** After long dictation sessions, quitting (or restarting for an update) could make other apps see key presses nobody made — a phantom Fn tap, or even another app's shortcut like a screenshot hotkey firing. The 1.0.21 mitigation kept Koe's keyboard listener in a passive mode that cannot cause this, but two features added in 1.0.22 — accepting the raw transcript with Return during LLM correction, and the template number shortcuts — quietly switched it back to an intercepting mode around every correction and every template window. Those keys are now captured through the system's hotkey facility instead, so the keyboard listener stays passive for its entire lifetime when the trigger is a modifier key (Fn, Option, …). The Return accept and number shortcuts work exactly as before.
+
+## 1.0.28 - 2026-08-07
+
+### Changed
+
+- **The settings window has been redesigned.** Navigation moved from the top toolbar to a sidebar that groups the panes by what they configure (Recognition, Input, Text), and everything now sits on translucent cards floating over a soft diagonal gradient, in both light and dark. The window is also a fixed size instead of resizing itself to every pane, so the content no longer jumps when you switch sections — longer panes scroll — and Save/Cancel stay pinned at the bottom instead of scrolling away.
+- **LLM correction is now off by default for new installs.** A fresh install had it switched on with no API key configured, so every dictation ended in an error until you set up a profile. Turn it on in Settings → LLM once a profile has credentials. Existing installs are untouched and keep whatever the setting was.
+
+### Fixed
+
+- The ASR connection test result is visible again for the providers with a short settings form (DoubaoIME, Apple Speech, WeType). The result line was positioned for the tallest form, so for these it was drawn past the bottom of the window and a failed test appeared to do nothing.
+- The LLM profile list no longer clips the protocol subtitle under each profile name.
+
+## 1.0.27 - 2026-08-07
+
+### Added
+
+- **Start and stop voice input from the status bar menu.** The menu's status section now has a toggle item, so dictation still works when the global hotkey is unavailable (another app grabbed the trigger key, Accessibility permission not granted yet, …). A menu-started session behaves exactly like a hotkey-started one — same overlay, ASR, correction and paste — and either input can end it: the trigger key stops a session the menu started, and the menu stops one the trigger key started.
+
+## 1.0.26 - 2026-08-05
+
+### Improved
+
+- **WeType (On-Device) now streams live, low-latency results.** The offline model previously showed its transcript only after you stopped talking. It now uses the model's native KV-cache streaming to emit interim results while you speak (a fast, low-latency pass), then finalizes a full-quality transcript when you stop — so the overlay pill updates live like the cloud providers.
+
+## 1.0.25 - 2026-08-05
+
+### Added
+
+- **WeType (On-Device) — a fully on-device Chinese voice input.** Reverse-engineered from WeChat Input Method's offline voice model and reimplemented in pure Rust: everything runs locally (no network, no account, no server round-trip), about 180 MB, faster than real-time on Apple Silicon. Pick "WeType (On-Device)" as your ASR provider and download the model once from Settings.
+
+## 1.0.23 - 2026-07-19
+
+### Fixed
+
+- **Fixed DoubaoIME producing duplicated, ever-growing transcripts (regression in 1.0.22).** A change meant to fix the live-caption freeze after a speech pause assumed the server only sends per-segment text, but DoubaoIME responses often carry the full cumulative transcript — the committed-text prefix then doubled the output at every finalized segment. The change is reverted; DoubaoIME behaves as in 1.0.21 again (including the cosmetic caption-freeze quirk, which needs a different fix).
+
+## 1.0.22 - 2026-07-19
+
+### Added
+
+- Added an LLM auto-paste toggle (`llm.auto_paste_processed_text`, on by default) in the LLM pane. When off, the processed text is copied to the clipboard and the overlay shows it with a "✓ Copied" badge instead of pasting into the focused app — for workflows where you want to review before inserting.
+- While the LLM correction is running ("Thinking…"), you can now accept the raw ASR transcript immediately by pressing Return or clicking the overlay. The correction is cancelled and the raw text is delivered right away — useful when the correction is slow and the transcript is already good enough.
+
+### Fixed
+
+- The overlay pill no longer shows blank rows during voice input. Two causes fixed: the transcript document kept a stale (taller) height when the live transcript shrank, pinning the leftover space into view; and trailing whitespace/newlines in ASR or LLM output rendered as phantom empty lines.
+- The live caption no longer freezes after a speech pause when a new sentence happens to begin with the same character as the previous one (DoubaoIME segment tracking).
+- GLM and MiMo transcriptions no longer lose results at stream end: internal streaming state was reset between reads, which could drop the final transcript (and any updates buffered in the same network read) — most visible as a session ending with no text despite a successful recognition.
+
 ## 1.0.21 - 2026-07-16
 
 ### Fixed

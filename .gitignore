@@ -46,3 +46,9 @@ koe-core/target/
 
 # Lucky local session notes (not project content)
 .memory/
+KoeApp/build-ci/
+KoeApp/build-local/
+
+# leftover / caches
+koe-asr/_backup_online_ws/
+**/__pycache__/

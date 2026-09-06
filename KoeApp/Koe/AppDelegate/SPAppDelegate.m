@@ -40,6 +40,9 @@
 @property (nonatomic, copy) NSString *instantPastedText;
 @property (nonatomic, assign) BOOL instantPasteKeepClipboard;
 @property (nonatomic, strong) id numberKeyMonitor;
+@property (nonatomic, assign) BOOL llmCorrectionInProgress;
+@property (nonatomic, assign) BOOL rawAsrFallbackInteractionActive;
+@property (nonatomic, assign) BOOL sessionWantsAudioCapture;
 @property (nonatomic, assign) BOOL audioPreparationEnabled;
 @property (nonatomic, assign) BOOL preCaptureInterruptedPendingSessionEnd;
 @property (nonatomic, assign) BOOL loggedFirstRecognitionForActivation;
@@ -48,6 +51,8 @@
 @end
 
 @implementation SPAppDelegate
+
+static const NSTimeInterval kManualPasteResultLingerDuration = 8.0;
 
 static BOOL configFlagEnabled(const char *keyPath) {
     char *rawValue = sp_config_get(keyPath);
@@ -63,21 +68,71 @@ static BOOL configFlagEnabled(const char *keyPath) {
            [value isEqualToString:@"on"];
 }
 
+// A guard bound to ONE session's identity via its session token. Injections
+// scheduled by an older session carry that session's guard, so a newer session
+// (which bumps the token) can neither authorize nor be hijacked by them; the
+// guard also refuses to fire while the app is quitting.
+//
+// Koe intentionally does NOT restrict injection to the app that was frontmost
+// when dictation began. Starting a session in one app and pasting into another
+// (dictate from a terminal, paste into a chat box) is a normal, supported
+// workflow, so the paste lands in whatever app is frontmost at injection time.
+- (SPPasteInjectionGuard)injectionGuardForSessionToken:(uint64_t)token {
+    __weak typeof(self) weakSelf = self;
+    return ^BOOL{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.quitting) return NO;
+        return token == strongSelf.rustBridge.currentSessionToken;
+    };
+}
+
 - (BOOL)prepareAudioQueueForResolvedDevice {
     if (!self.audioPreparationEnabled) return NO;
     [self.audioCaptureManager setInputDeviceID:[self.audioDeviceManager resolvedDeviceID]];
     return [self.audioCaptureManager prepare];
 }
 
+static BOOL configFlagEnabledWithDefault(const char *keyPath, BOOL defaultValue) {
+    char *rawValue = sp_config_get(keyPath);
+    if (!rawValue) return defaultValue;
+
+    BOOL enabled = defaultValue;
+    if (strcmp(rawValue, "true") == 0) {
+        enabled = YES;
+    } else if (strcmp(rawValue, "false") == 0) {
+        enabled = NO;
+    }
+    sp_core_free_string(rawValue);
+    return enabled;
+}
+
+// Phantom-key lab switches (issues #57/#65): env flags that disable whole
+// subsystems so the arming source can be bisected with real-usage rounds.
+// KOE_LAB_NO_HOTKEY=1  -> no SPHotkeyMonitor at all (no tap/monitors/Carbon)
+// KOE_LAB_NO_AUDIO=1   -> no prepared AudioQueue (mic device not held)
+// (this fork ships no updater, so the original KOE_LAB_NO_SPARKLE is gone)
+static BOOL SPLabFlag(const char *name) {
+    const char *value = getenv(name);
+    return value && value[0] == '1';
+}
+
 - (BOOL)shouldShowPromptTemplateButtons {
     return configFlagEnabled("llm.prompt_templates_enabled");
 }
 
+- (BOOL)shouldAutoPasteProcessedText {
+    return configFlagEnabledWithDefault("llm.auto_paste_processed_text", YES);
+}
+
 - (void)showPromptTemplateButtonsIfNeededOrDismiss {
+    [self showPromptTemplateButtonsIfNeededOrDismissWithLingerDuration:0];
+}
+
+- (void)showPromptTemplateButtonsIfNeededOrDismissWithLingerDuration:(NSTimeInterval)lingerDuration {
     [self startAnyKeyDismissMonitoring];
 
     if (![self shouldShowPromptTemplateButtons]) {
-        [self.overlayPanel lingerAndDismiss];
+        [self.overlayPanel lingerAndDismissWithDuration:lingerDuration];
         return;
     }
 
@@ -98,10 +153,10 @@ static BOOL configFlagEnabled(const char *keyPath) {
 
     NSLog(@"[Koe] Prompt templates visible: %lu / %lu", (unsigned long)visibleTemplates.count, (unsigned long)templates.count);
     if (visibleTemplates.count > 0 && self.lastAsrText.length > 0) {
-        [self.overlayPanel showTemplateButtons:visibleTemplates];
-        [self startNumberKeyMonitoring];
+        [self.overlayPanel showTemplateButtons:visibleTemplates lingerDuration:lingerDuration];
+        [self startNumberKeyMonitoringWithVisibleCount:(NSInteger)visibleTemplates.count];
     } else {
-        [self.overlayPanel lingerAndDismiss];
+        [self.overlayPanel lingerAndDismissWithDuration:lingerDuration];
     }
 }
 
@@ -248,29 +303,39 @@ static BOOL configFlagEnabled(const char *keyPath) {
 
         // Build the queue after TCC confirms microphone access, but do not
         // start hardware yet. The trigger-down path starts this prepared queue.
-        self.audioPreparationEnabled = YES;
-        if (![self prepareAudioQueueForResolvedDevice]) {
-            NSLog(@"[Koe] Initial audio queue preparation failed; trigger-down will retry");
+        if (SPLabFlag("KOE_LAB_NO_AUDIO")) {
+            NSLog(@"[Koe] LAB: audio queue preparation disabled");
+        } else {
+            self.audioPreparationEnabled = YES;
+            if (![self prepareAudioQueueForResolvedDevice]) {
+                NSLog(@"[Koe] Initial audio queue preparation failed; trigger-down will retry");
+            }
         }
 
         // Start hotkey monitor (let it try CGEventTap directly — the probe may give false negatives)
-        self.hotkeyMonitor = [[SPHotkeyMonitor alloc] initWithDelegate:self];
+        if (SPLabFlag("KOE_LAB_NO_HOTKEY")) {
+            NSLog(@"[Koe] LAB: hotkey stack disabled (no tap, no NSEvent monitors, no Carbon)");
+        } else {
+            self.hotkeyMonitor = [[SPHotkeyMonitor alloc] initWithDelegate:self];
 
-        // Apply hotkey configuration from config.yaml
-        struct SPHotkeyConfig hotkeyConfig = sp_core_get_hotkey_config();
-        [self applyHotkeyConfig:hotkeyConfig restartMonitorIfNeeded:NO];
+            // Apply hotkey configuration from config.yaml
+            struct SPHotkeyConfig hotkeyConfig = sp_core_get_hotkey_config();
+            [self applyHotkeyConfig:hotkeyConfig restartMonitorIfNeeded:NO];
 
-        [self.hotkeyMonitor start];
-        NSLog(@"[Koe] Ready — hotkey monitor active");
+            [self.hotkeyMonitor start];
+            NSLog(@"[Koe] Ready — hotkey monitor active");
+        }
 
         // Start watching config file for hotkey changes
         [self startConfigWatcher];
     }];
+
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
     NSLog(@"[Koe] Application terminating...");
     self.quitting = YES;
+    self.sessionWantsAudioCapture = NO;
     // Stop the hotkey monitor before any slow teardown so its event tap
     // cannot stall the session keyboard stream (see statusBarDidSelectQuit).
     // Safe to call twice — stop() is idempotent.
@@ -438,6 +503,7 @@ static BOOL configFlagEnabled(const char *keyPath) {
     [self.audioCaptureManager cancelPreCapture];
     if (self.preCaptureInterruptedPendingSessionEnd) {
         self.preCaptureInterruptedPendingSessionEnd = NO;
+        self.sessionWantsAudioCapture = NO;
         [self.audioCaptureManager stopCapture];
         [self.rustBridge endSession];
     }
@@ -464,12 +530,14 @@ static BOOL configFlagEnabled(const char *keyPath) {
 
 - (void)hotkeyMonitorDidDetectHoldStart {
     NSLog(@"[Koe] Hold start detected");
+    [self deactivateRawAsrFallbackInteraction];
     [self.audioCaptureManager logActivationMilestone:@"hold decision"];
     [self stopNumberKeyMonitoring];
     [self stopAnyKeyDismissMonitoring];
     [self.overlayPanel hideTemplateButtons];
     self.showingError = NO;
     [self cancelPendingSessionEnd];
+    self.sessionWantsAudioCapture = YES;
     self.preCaptureInterruptedPendingSessionEnd = NO;
     if (self.audioCaptureManager.isCapturing && !self.audioCaptureManager.isPreCapturing) {
         [self.audioCaptureManager stopCapture];
@@ -499,6 +567,7 @@ static BOOL configFlagEnabled(const char *keyPath) {
     self.preCaptureInterruptedPendingSessionEnd = NO;
     dispatch_block_t block = dispatch_block_create(0, ^{
         self.pendingSessionEndBlock = nil;
+        self.sessionWantsAudioCapture = NO;
         [self.audioCaptureManager stopCapture];
         [self.rustBridge endSession];
     });
@@ -509,12 +578,14 @@ static BOOL configFlagEnabled(const char *keyPath) {
 
 - (void)hotkeyMonitorDidDetectTapStart {
     NSLog(@"[Koe] Tap start detected");
+    [self deactivateRawAsrFallbackInteraction];
     [self.audioCaptureManager logActivationMilestone:@"tap decision"];
     [self stopNumberKeyMonitoring];
     [self stopAnyKeyDismissMonitoring];
     [self.overlayPanel hideTemplateButtons];
     self.showingError = NO;
     [self cancelPendingSessionEnd];
+    self.sessionWantsAudioCapture = YES;
     self.preCaptureInterruptedPendingSessionEnd = NO;
     if (self.audioCaptureManager.isCapturing && !self.audioCaptureManager.isPreCapturing) {
         [self.audioCaptureManager stopCapture];
@@ -541,6 +612,7 @@ static BOOL configFlagEnabled(const char *keyPath) {
     [self cancelPendingSessionEnd];
     dispatch_block_t block = dispatch_block_create(0, ^{
         self.pendingSessionEndBlock = nil;
+        self.sessionWantsAudioCapture = NO;
         [self.audioCaptureManager stopCapture];
         [self.rustBridge endSession];
     });
@@ -555,31 +627,34 @@ static BOOL configFlagEnabled(const char *keyPath) {
     struct SPFeedbackConfig feedbackConfig = sp_core_get_feedback_config();
     self.audioCaptureManager.muteOutputEnabled = feedbackConfig.mute_system_output;
     [self.audioCaptureManager setInputDeviceID:[self.audioDeviceManager resolvedDeviceID]];
-    BOOL started = [self.audioCaptureManager startCaptureWithAudioCallback:^(const void *buffer, uint32_t length, uint64_t timestamp) {
+    uint64_t token = self.rustBridge.currentSessionToken;
+    SPAudioFrameCallback callback = ^(const void *buffer, uint32_t length, uint64_t timestamp) {
         [self.rustBridge pushAudioFrame:buffer length:length timestamp:timestamp];
-    } includePreRoll:includePreRoll];
-    if (started) return;
+    };
+
+    // AudioQueue capture starts cheaply without blocking the main thread, so a
+    // synchronous start is fine here.
+    if ([self.audioCaptureManager startCaptureWithAudioCallback:callback
+                                                 includePreRoll:includePreRoll]) return;
 
     // After a device route change or fresh permission grant the audio
-    // subsystem may need a moment to settle.  Retry once after a short delay.
+    // subsystem may need a moment to settle. Retry once after a short delay.
     NSLog(@"[Koe] Audio capture failed on first attempt, retrying in 500ms...");
-    uint64_t token = self.rustBridge.currentSessionToken;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)),
                    dispatch_get_main_queue(), ^{
         if (token != self.rustBridge.currentSessionToken) return;
         if (self.quitting) return;
+        if (!self.sessionWantsAudioCapture) return;
 
         struct SPFeedbackConfig retryFeedback = sp_core_get_feedback_config();
         self.audioCaptureManager.muteOutputEnabled = retryFeedback.mute_system_output;
         [self.audioCaptureManager setInputDeviceID:[self.audioDeviceManager resolvedDeviceID]];
-        BOOL retryStarted = [self.audioCaptureManager startCaptureWithAudioCallback:^(const void *buffer, uint32_t length, uint64_t timestamp) {
-            [self.rustBridge pushAudioFrame:buffer length:length timestamp:timestamp];
-        } includePreRoll:includePreRoll];
-        if (!retryStarted) {
-            [self handleAudioCaptureError:@"Failed to start audio capture"];
-        } else {
+        if ([self.audioCaptureManager startCaptureWithAudioCallback:callback
+                                                     includePreRoll:includePreRoll]) {
             NSLog(@"[Koe] Audio capture started on retry");
+            return;
         }
+        [self handleAudioCaptureError:@"Failed to start audio capture"];
     });
 }
 
@@ -602,6 +677,8 @@ static BOOL configFlagEnabled(const char *keyPath) {
     [self stopCancelKeyMonitoring];
     self.sessionState = @"idle";
     NSLog(@"[Koe] Final text received (%lu chars)", (unsigned long)text.length);
+    self.llmCorrectionInProgress = NO;
+    [self deactivateRawAsrFallbackInteraction];
 
     // Record history
     NSInteger durationMs = 0;
@@ -622,47 +699,80 @@ static BOOL configFlagEnabled(const char *keyPath) {
     // target app; apply the correction in place instead of pasting again.
     if ([self finishInstantPasteWithFinalText:text]) return;
 
-    // Show corrected text in overlay before pasting
-    [self.overlayPanel updateDisplayText:text];
-
-    [self.statusBarManager updateState:@"pasting"];
-    [self.overlayPanel updateState:@"pasting"];
-
-    // Backup clipboard, write text, paste, then restore the previous
-    // clipboard contents.  With paste.copy_result_to_clipboard enabled the
-    // result stays on the clipboard instead (same as template rewrites), so
-    // the backup/restore pair is skipped entirely.
+    // With paste.copy_result_to_clipboard enabled the result stays on the
+    // clipboard after an auto-paste (same as template rewrites), so the
+    // backup/restore pair around the injection is skipped entirely. The
+    // no-auto-paste branch below already leaves the text there.
     BOOL keepResultOnClipboard = configFlagEnabled("paste.copy_result_to_clipboard");
-    if (!keepResultOnClipboard) {
-        [self.clipboardManager backup];
-    }
-    [self.clipboardManager writeText:text];
-
     uint64_t token = self.rustBridge.currentSessionToken;
-
+    SPPasteInjectionGuard guard = [self injectionGuardForSessionToken:token];
+    BOOL shouldAutoPaste = [self shouldAutoPasteProcessedText];
     BOOL accessOK = [self.permissionManager isAccessibilityGranted];
+    BOOL canAutoPaste = shouldAutoPaste && accessOK;
     NSLog(@"[Koe] Accessibility granted: %@", accessOK ? @"YES" : @"NO");
 
-    if (accessOK) {
+    if (canAutoPaste) {
+        // Show corrected text in overlay before pasting
+        [self.overlayPanel updateDisplayText:text];
+        [self.statusBarManager updateState:@"pasting"];
+        [self.overlayPanel updateState:@"pasting"];
+
+        // Auto-paste flow temporarily backs up the clipboard, then restores it.
+        if (!keepResultOnClipboard) {
+            [self.clipboardManager backup];
+        }
+        [self.clipboardManager writeText:text];
+
         BOOL autoReturn = configFlagEnabled("paste.auto_return");
-        [self.pasteManager simulatePasteWithCompletion:^{
-            NSLog(@"[Koe] Paste completion callback fired");
-            if (autoReturn) {
-                [self.pasteManager simulateReturnKey];
-            }
-            if (keepResultOnClipboard) {
-                NSLog(@"[Koe] Result kept on clipboard (paste.copy_result_to_clipboard)");
-            } else {
-                [self.clipboardRestorePolicy scheduleRestoreForCurrentSession];
-            }
+        [self.pasteManager simulatePasteWithGuard:guard completion:^(BOOL posted) {
+            // A newer session owns the clipboard and the UI now; this
+            // callback must not touch either. Checked BEFORE any side
+            // effect, not just before the UI updates.
             if (token != self.rustBridge.currentSessionToken) return;
+            NSLog(@"[Koe] Paste completion callback fired (posted=%d)", posted);
+            if (posted) {
+                // Return is only meaningful after the paste was actually
+                // injected — otherwise it would submit whatever was already
+                // in the target app's input field.
+                if (autoReturn) {
+                    [self.pasteManager simulateReturnKeyWithGuard:guard];
+                }
+                if (keepResultOnClipboard) {
+                    NSLog(@"[Koe] Result kept on clipboard (paste.copy_result_to_clipboard)");
+                } else {
+                    [self.clipboardRestorePolicy scheduleRestoreForCurrentSession];
+                }
+            } else {
+                // Nothing was injected. Leave the text on the clipboard so
+                // the user can paste manually; restoring the backup over it
+                // would throw the transcript away.
+                [self.clipboardManager cancelPendingRestore];
+                [self.overlayPanel showResultBadge:@"✓ Copied"];
+            }
             [self.statusBarManager updateState:@"idle"];
             [self showPromptTemplateButtonsIfNeededOrDismiss];
         }];
     } else {
-        NSLog(@"[Koe] Accessibility not granted — text copied to clipboard only");
+        [self.clipboardManager cancelPendingRestore];
+        [self.clipboardManager writeText:text];
+
+        BOOL showCopiedBadge = NO;
+        NSTimeInterval lingerDuration = 0;
+        if (!shouldAutoPaste) {
+            NSLog(@"[Koe] Auto-paste disabled — processed text copied to clipboard only");
+            showCopiedBadge = YES;
+            lingerDuration = kManualPasteResultLingerDuration;
+        } else {
+            NSLog(@"[Koe] Accessibility not granted — text copied to clipboard only");
+        }
+
+        [self.overlayPanel updateDisplayText:text];
+        [self.overlayPanel updateState:@"pasting"];
+        if (showCopiedBadge) {
+            [self.overlayPanel showResultBadge:@"✓ Copied"];
+        }
         [self.statusBarManager updateState:@"idle"];
-        [self showPromptTemplateButtonsIfNeededOrDismiss];
+        [self showPromptTemplateButtonsIfNeededOrDismissWithLingerDuration:lingerDuration];
     }
 
     [self applyDeferredConfigReloadIfNeeded];
@@ -675,9 +785,12 @@ static BOOL configFlagEnabled(const char *keyPath) {
     os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_ERROR, "[Koe] Session error: %{public}@", message ?: @"unknown error");
     NSLog(@"[Koe] Session error: %@", message);
     self.showingError = YES;
+    self.llmCorrectionInProgress = NO;
+    [self deactivateRawAsrFallbackInteraction];
     self.instantPastedText = nil;
     [self.instantPasteGuard reset];
     [self.cuePlayer playError];
+    self.sessionWantsAudioCapture = NO;
     [self.audioCaptureManager stopCapture];
     [self.hotkeyMonitor resetToIdle];
     [self.statusBarManager updateState:@"error"];
@@ -782,6 +895,7 @@ static BOOL configFlagEnabled(const char *keyPath) {
     }
     self.lastAsrText = text;
     [self.overlayPanel updateDisplayText:text];
+    [self activateRawAsrFallbackInteractionIfPossible];
 
     [self maybeInstantPasteAsrText:text];
 }
@@ -810,13 +924,26 @@ static BOOL configFlagEnabled(const char *keyPath) {
     [self.clipboardManager writeText:text];
 
     uint64_t token = self.rustBridge.currentSessionToken;
-    [self.pasteManager simulatePasteWithCompletion:^{
+    [self.pasteManager simulatePasteWithGuard:[self injectionGuardForSessionToken:token]
+                                   completion:^(BOOL posted) {
+        // A newer session owns this state now — checked before any mutation
+        // so a stale callback cannot clear the new session's instant-paste
+        // bookkeeping or cancel its clipboard restore.
+        if (token != self.rustBridge.currentSessionToken) return;
+        if (!posted) {
+            // Nothing was pasted. Clear the instant-paste state so the
+            // normal final-text flow (which would otherwise treat the raw
+            // text as already delivered) performs the paste instead.
+            self.instantPastedText = nil;
+            [self.instantPasteGuard reset];
+            [self.clipboardManager cancelPendingRestore];
+            return;
+        }
         // The correction may have replaced the clipboard content already
         // (fast LLM); in that case the backup must not be restored over it.
         if (!self.instantPasteKeepClipboard) {
             [self.clipboardRestorePolicy scheduleRestoreForCurrentSession];
         }
-        if (token != self.rustBridge.currentSessionToken) return;
         // Only capture when the correction hasn't been handled yet.
         if ([text isEqualToString:self.instantPastedText]) {
             [self.instantPasteGuard captureAfterPasteWithRawText:text];
@@ -854,8 +981,8 @@ static BOOL configFlagEnabled(const char *keyPath) {
         [self.clipboardManager cancelPendingRestore];
         [self.clipboardManager writeText:text];
         [self.statusBarManager updateState:@"idle"];
-        [self.overlayPanel updateDisplayText:[text stringByAppendingString:@"  ✓ Copied"]];
         [self.overlayPanel updateState:@"pasting"];
+        [self.overlayPanel showResultBadge:@"✓ Copied"];
         [self.overlayPanel lingerAndDismiss];
     }
 
@@ -881,8 +1008,9 @@ static BOOL configFlagEnabled(const char *keyPath) {
 
     // Show result with "Copied" indicator
     [self.statusBarManager updateState:@"idle"];
-    [self.overlayPanel updateDisplayText:[text stringByAppendingString:@"  ✓ Copied"]];
+    [self.overlayPanel updateDisplayText:text];
     [self.overlayPanel updateState:@"pasting"];
+    [self.overlayPanel showResultBadge:@"✓ Copied"];
     [self.overlayPanel lingerAndDismiss];
 }
 
@@ -895,9 +1023,72 @@ static BOOL configFlagEnabled(const char *keyPath) {
     if (SPSessionStateIsTerminal(state)) {
         [self stopCancelKeyMonitoring];
     }
+    BOOL isCorrecting = [state isEqualToString:@"correcting"];
+    if (isCorrecting) {
+        self.llmCorrectionInProgress = YES;
+    } else if ([state hasPrefix:@"recording"] ||
+               [state isEqualToString:@"preparing_paste"] ||
+               [state isEqualToString:@"pasting"] ||
+               [state isEqualToString:@"cancelled"] ||
+               [state isEqualToString:@"idle"] ||
+               [state isEqualToString:@"failed"]) {
+        self.llmCorrectionInProgress = NO;
+        [self deactivateRawAsrFallbackInteraction];
+    }
     [self.statusBarManager updateState:state];
     [self.overlayPanel updateState:state];
+    if (isCorrecting) {
+        [self activateRawAsrFallbackInteractionIfPossible];
+    }
     [self applyDeferredConfigReloadIfNeeded];
+}
+
+#pragma mark - Raw ASR Fallback
+
+- (void)activateRawAsrFallbackInteractionIfPossible {
+    if (!self.llmCorrectionInProgress || self.lastAsrText.length == 0) return;
+
+    self.rawAsrFallbackInteractionActive = YES;
+    [self.overlayPanel setRawAsrFallbackClickEnabled:YES];
+
+    // Assign the handler first: installing it arms the capture backend
+    // (Carbon hotkeys for modifier-only triggers, the consuming tap
+    // otherwise), so canConsumeHandlerKeyEvents is meaningful only after
+    // this assignment.
+    __weak typeof(self) weakSelf = self;
+    self.hotkeyMonitor.enterKeyHandler = ^BOOL{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return NO;
+        return [strongSelf requestRawAsrFallbackFromUserAction:@"enter"];
+    };
+    if (!self.hotkeyMonitor.canConsumeHandlerKeyEvents) {
+        self.hotkeyMonitor.enterKeyHandler = nil;
+    }
+}
+
+- (void)deactivateRawAsrFallbackInteraction {
+    self.rawAsrFallbackInteractionActive = NO;
+    self.hotkeyMonitor.enterKeyHandler = nil;
+    [self.overlayPanel setRawAsrFallbackClickEnabled:NO];
+}
+
+- (BOOL)requestRawAsrFallbackFromUserAction:(NSString *)action {
+    if (!self.rawAsrFallbackInteractionActive || self.lastAsrText.length == 0) {
+        return NO;
+    }
+
+    BOOL accepted = [self.rustBridge acceptAsrResult];
+    NSLog(@"[Koe] Raw ASR fallback requested via %@ (%@)",
+          action ?: @"unknown",
+          accepted ? @"sent" : @"not active");
+
+    self.llmCorrectionInProgress = NO;
+    [self deactivateRawAsrFallbackInteraction];
+    // Consume the triggering event even if the Rust send failed: a failure
+    // means the correction already finished and its final text is in flight,
+    // so letting the Return through would type a stray newline right before
+    // the paste lands.
+    return YES;
 }
 
 #pragma mark - Audio Error Recovery
@@ -910,6 +1101,7 @@ static BOOL configFlagEnabled(const char *keyPath) {
     self.sessionState = @"error";
     self.showingError = YES;
     [self.cuePlayer playError];
+    self.sessionWantsAudioCapture = NO;
     [self.rustBridge cancelSession];
     [self.hotkeyMonitor resetToIdle];
     [self.statusBarManager updateState:@"error"];
@@ -972,14 +1164,15 @@ static BOOL configFlagEnabled(const char *keyPath) {
 
 - (void)statusBarDidSelectQuit {
     self.quitting = YES;
+    self.sessionWantsAudioCapture = NO;
     self.hotkeyMonitor.suspended = YES;
     [self stopCancelKeyMonitoring];
 
-    // Stop the hotkey monitor FIRST, before any slow teardown (audio, Rust).
-    // While the monitor's event tap is alive, a blocked process stalls the
-    // session's keyboard stream: keystrokes get swallowed and WindowServer
-    // accumulates stale modifier state that it flushes as phantom
-    // FlagsChanged events when the tap dies (issues #57/#65).
+    // Stop the hotkey monitor FIRST, before any slow teardown (audio, Rust):
+    // while a CONSUMING tap is alive (non-modifier triggers), a blocked
+    // process would stall the session's keyboard stream for every app.
+    // (The historical phantom-keys-at-quit bug, issues #57/#65, turned out
+    // to be SPPermissionManager's leaked probe taps, not this teardown.)
     [self.hotkeyMonitor stop];
 
     // Cancel any pending session-end block so it cannot trigger a paste
@@ -991,6 +1184,25 @@ static BOOL configFlagEnabled(const char *keyPath) {
     [self.audioCaptureManager shutdown];
     [self.rustBridge cancelSession];
     [NSApp terminate:nil];
+}
+
+- (void)statusBarDidSelectToggleVoiceInput {
+    // Reuse the hotkey toggle path verbatim so a menu-driven session is
+    // indistinguishable from a tap-started one, and keep the hotkey state
+    // machine in sync so the trigger key stops (not restarts) this session.
+    if ([self.sessionState hasPrefix:@"recording"]) {
+        NSLog(@"[Koe] Voice input stopped from menu");
+        [self hotkeyMonitorDidDetectTapEnd];
+        [self.hotkeyMonitor resetToIdle];
+        return;
+    }
+    NSLog(@"[Koe] Voice input started from menu");
+    [self hotkeyMonitorDidBeginTrigger];
+    // Arm before starting: if the session fails to begin, the resetToIdle
+    // inside handleAudioCaptureError must be the last write to the state
+    // machine, otherwise it is left in a recording state with no session.
+    [self.hotkeyMonitor markExternalToggleRecording];
+    [self hotkeyMonitorDidDetectTapStart];
 }
 
 - (void)statusBarDidSelectAudioDeviceWithUID:(NSString *)uid {
@@ -1029,6 +1241,16 @@ static BOOL configFlagEnabled(const char *keyPath) {
 
 #pragma mark - SPOverlayPanelDelegate
 
+- (void)overlayPanelDidDismiss:(id)panel {
+    [self deactivateRawAsrFallbackInteraction];
+    [self stopNumberKeyMonitoring];
+    [self stopAnyKeyDismissMonitoring];
+}
+
+- (void)overlayPanelDidRequestRawAsrFallback:(id)panel {
+    [self requestRawAsrFallbackFromUserAction:@"overlay-click"];
+}
+
 - (void)overlayPanel:(id)panel didSelectTemplateAtIndex:(NSInteger)templateIndex {
     NSLog(@"[Koe] Template selected: index %ld", (long)templateIndex);
     [self stopNumberKeyMonitoring];
@@ -1047,12 +1269,14 @@ static BOOL configFlagEnabled(const char *keyPath) {
 
 #pragma mark - Number Key Monitoring
 
-- (void)startNumberKeyMonitoring {
+- (void)startNumberKeyMonitoringWithVisibleCount:(NSInteger)visibleCount {
     __weak typeof(self) weakSelf = self;
-    // Assign the handler first: for modifier-only triggers the monitor runs
-    // a listen-only tap and only upgrades to a consuming tap while a number
-    // handler is installed, so canConsumeGlobalKeyEvents is meaningful only
-    // after this assignment.
+    // Limit the capture to digits that actually map to a visible template so
+    // unassigned digits are never swallowed globally. Set BEFORE the handler:
+    // assigning the handler arms the capture backend (Carbon hotkeys for
+    // modifier-only triggers, the consuming tap otherwise), so
+    // canConsumeHandlerKeyEvents is meaningful only after that assignment.
+    self.hotkeyMonitor.numberKeyCaptureLimit = visibleCount;
     self.hotkeyMonitor.numberKeyHandler = ^BOOL(NSInteger number) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return NO;
@@ -1064,9 +1288,9 @@ static BOOL configFlagEnabled(const char *keyPath) {
         return handled;
     };
 
-    if (!self.hotkeyMonitor.canConsumeGlobalKeyEvents) {
+    if (!self.hotkeyMonitor.canConsumeHandlerKeyEvents) {
         self.hotkeyMonitor.numberKeyHandler = nil;
-        NSLog(@"[Koe] Template selector visible (click-only; global number shortcuts unavailable without an active suppressing event tap)");
+        NSLog(@"[Koe] Template selector visible (click-only; global number shortcuts unavailable)");
         return;
     }
     NSLog(@"[Koe] Template selector visible (global number shortcuts active)");

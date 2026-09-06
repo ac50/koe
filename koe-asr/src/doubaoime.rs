@@ -17,16 +17,26 @@ type WsStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 // ─── Constants ─────────────────────────────────────────────────────
 
 const WEBSOCKET_URL: &str = "wss://frontier-audio-ime-ws.doubao.com/ocean/api/v1/ws";
-const REGISTER_URL: &str = "https://log.snssdk.com/service/2/device_register/";
-const SETTINGS_URL: &str = "https://is.snssdk.com/service/settings/v3/";
+// Device registration endpoint. The official IME (1.3.7) moved this off
+// `log.snssdk.com` to `log-klink.zijieapi.com`; the old snssdk host is also on
+// common ad/tracking blocklists (e.g. Surge/Clash reject rules), so registration
+// there fails outright for many users. This host is not on those lists.
+const REGISTER_URL: &str = "https://log-klink.zijieapi.com/service/2/device_register/";
 const AID: u32 = 401734;
-const USER_AGENT: &str = "com.bytedance.android.doubaoime/100102018 (Linux; U; Android 16; en_US; Pixel 7 Pro; Build/BP2A.250605.031.A2; Cronet/TTNetVersion:94cf429a 2025-11-17 QuicVersion:1f89f732 2025-05-08)";
+// Fixed ASR app key baked into the official Doubao IME (com.bytedance.android
+// .input.common.asr.api.IAsr). The IME sends this as the ASR WebSocket app key;
+// it is NOT the per-install `asr_config.app_key` that the settings endpoint
+// returns (that value is only a config default, and routing with it now fails
+// with "service discovery failure"). Kept in sync with the shipped app.
+const ASR_APP_KEY: &str = "OrnqKvSSrs";
+const APP_VERSION_CODE: &str = "100307013";
+const APP_VERSION_NAME: &str = "1.3.7";
+const USER_AGENT: &str = "com.bytedance.android.doubaoime/100307013 (Linux; U; Android 16; en_US; Pixel 7 Pro; Build/BP2A.250605.031.A2; Cronet/TTNetVersion:94cf429a 2025-11-17 QuicVersion:1f89f732 2025-05-08)";
 
 const SAMPLE_RATE: u32 = 16000;
 const FRAME_DURATION_MS: u32 = 20;
 const SAMPLES_PER_FRAME: usize = (SAMPLE_RATE * FRAME_DURATION_MS / 1000) as usize; // 320
 const BYTES_PER_FRAME: usize = SAMPLES_PER_FRAME * 2; // 640
-const TOKEN_REFRESH_INTERVAL_MS: u64 = 12 * 60 * 60 * 1000;
 
 // ─── Protobuf Encoding/Decoding ────────────────────────────────────
 
@@ -224,21 +234,6 @@ struct DeviceCredentials {
     token_updated_at_ms: u64,
 }
 
-fn unix_timestamp_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-
-fn should_refresh_token(creds: &DeviceCredentials) -> bool {
-    if creds.token.is_empty() || creds.token_updated_at_ms == 0 {
-        return true;
-    }
-
-    unix_timestamp_ms().saturating_sub(creds.token_updated_at_ms) >= TOKEN_REFRESH_INTERVAL_MS
-}
-
 fn generate_cdid() -> String {
     Uuid::new_v4().to_string()
 }
@@ -274,18 +269,75 @@ fn rand_bytes<const N: usize>() -> [u8; N] {
 }
 
 fn load_credentials(path: &Path) -> Option<DeviceCredentials> {
+    // The cached token is a secret. Files written by older releases (or
+    // tampered with externally) may carry loose permissions, and a token
+    // younger than the refresh interval is used as-is without ever passing
+    // through save_credentials — so enforce owner-only mode before trusting
+    // the cache. If the mode cannot be tightened, refuse the cached file and
+    // let the caller fetch fresh credentials (which rewrites it as 0600).
+    match enforce_owner_only(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            log::warn!(
+                "[DoubaoIME] cached credentials at {} could not be made owner-only ({e}); \
+                 ignoring cached file and fetching fresh credentials",
+                path.display()
+            );
+            return None;
+        }
+    }
     let data = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&data).ok()
 }
 
+/// Ensure the credential file is a regular file with owner-only (0600)
+/// permissions, chmodding it if the current mode is looser.
+fn enforce_owner_only(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 fn save_credentials(path: &Path, creds: &DeviceCredentials) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| AsrError::Connection(format!("create credential dir: {e}")))?;
+        if !parent.exists() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| AsrError::Connection(format!("create credential dir: {e}")))?;
+            // Best effort on the directory; the credential file itself is
+            // opened 0600 below, which is the hard line for the secret.
+            if let Err(e) = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+            {
+                log::warn!(
+                    "[DoubaoIME] could not tighten permissions on credential dir {}: {e}",
+                    parent.display()
+                );
+            }
+        }
     }
     let json = serde_json::to_string_pretty(creds)
         .map_err(|e| AsrError::Connection(format!("serialize credentials: {e}")))?;
-    std::fs::write(path, json)
+    // The token is a secret — keep the file owner-only, tightening the mode
+    // even when the file already exists with looser permissions.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| AsrError::Connection(format!("open credentials file: {e}")))?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| AsrError::Connection(format!("set credentials permissions: {e}")))?;
+    file.write_all(json.as_bytes())
         .map_err(|e| AsrError::Connection(format!("write credentials: {e}")))?;
     Ok(())
 }
@@ -298,10 +350,10 @@ fn build_register_body(cdid: &str, openudid: &str, clientudid: &str) -> serde_js
             "install_id": 0,
             "aid": AID,
             "app_name": "oime",
-            "version_code": 100102018,
-            "version_name": "1.1.2",
-            "manifest_version_code": 100102018,
-            "update_version_code": 100102018,
+            "version_code": 100307013,
+            "version_name": APP_VERSION_NAME,
+            "manifest_version_code": 100307013,
+            "update_version_code": 100307013,
             "channel": "official",
             "package": "com.bytedance.android.doubaoime",
             "device_platform": "android",
@@ -360,10 +412,10 @@ fn build_register_params(cdid: &str) -> Vec<(&'static str, String)> {
         ("channel", "official".into()),
         ("aid", AID.to_string()),
         ("app_name", "oime".into()),
-        ("version_code", "100102018".into()),
-        ("version_name", "1.1.2".into()),
-        ("manifest_version_code", "100102018".into()),
-        ("update_version_code", "100102018".into()),
+        ("version_code", APP_VERSION_CODE.into()),
+        ("version_name", APP_VERSION_NAME.into()),
+        ("manifest_version_code", APP_VERSION_CODE.into()),
+        ("update_version_code", APP_VERSION_CODE.into()),
         ("resolution", "1080*2400".into()),
         ("dpi", "420".into()),
         ("device_type", "Pixel 7 Pro".into()),
@@ -453,142 +505,43 @@ async fn register_device(http: &reqwest::Client, register_url: &str) -> Result<D
     })
 }
 
-async fn get_asr_token(
-    http: &reqwest::Client,
-    settings_url: &str,
-    device_id: &str,
-    cdid: &str,
-) -> Result<String> {
-    use md5::{Digest, Md5};
-
-    let body_str = "body=null";
-    let mut hasher = Md5::new();
-    hasher.update(body_str.as_bytes());
-    let x_ss_stub = format!("{:X}", hasher.finalize());
-
-    let aid_str = AID.to_string();
-    let rticket = format!(
-        "{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-    );
-    let params = vec![
-        ("device_platform", "android"),
-        ("os", "android"),
-        ("ssmix", "a"),
-        ("channel", "official"),
-        ("aid", aid_str.as_str()),
-        ("app_name", "oime"),
-        ("version_code", "100102018"),
-        ("version_name", "1.1.2"),
-        ("device_id", device_id),
-        ("cdid", cdid),
-        ("_rticket", rticket.as_str()),
-    ];
-
-    log::info!("[DoubaoIME] Fetching ASR token...");
-
-    let resp = http
-        .post(settings_url)
-        .header("User-Agent", USER_AGENT)
-        .header("x-ss-stub", &x_ss_stub)
-        .query(&params)
-        .body(body_str)
-        .send()
-        .await
-        .map_err(|e| http_error("settings request", &e))?;
-
-    let status = resp.status();
-    let resp_text = resp
-        .text()
-        .await
-        .map_err(|e| http_error("settings read body", &e))?;
-
-    if !status.is_success() {
-        return Err(AsrError::Connection(format!(
-            "settings HTTP {status}: {resp_text}"
-        )));
-    }
-
-    let resp_json: serde_json::Value = serde_json::from_str(&resp_text)
-        .map_err(|e| AsrError::Connection(format!("settings parse JSON: {e}")))?;
-
-    let token = resp_json
-        .get("data")
-        .and_then(|d| d.get("settings"))
-        .and_then(|s| s.get("asr_config"))
-        .and_then(|a| a.get("app_key"))
-        .and_then(|k| k.as_str())
-        .ok_or_else(|| AsrError::Connection("settings: no asr_config.app_key".into()))?
-        .to_string();
-
-    log::info!("[DoubaoIME] ASR token acquired");
-    Ok(token)
-}
-
 async fn ensure_credentials(
     credential_path: &Path,
     register_url: &str,
-    settings_url: &str,
     http_timeout: Duration,
 ) -> Result<DeviceCredentials> {
-    // Bound every registration/settings request: these run before the
-    // WS connect-timeout wrapper, so without their own timeout a stalled
-    // endpoint would hang the session silently and forever.
+    // Only a registered device_id is needed now — the ASR WebSocket authenticates
+    // with the fixed ASR_APP_KEY, so there is no per-install token to fetch or
+    // refresh (the old settings endpoint at is.snssdk.com returned only a config
+    // default and is itself on common ad/tracking blocklists). A cached device_id
+    // is reused indefinitely; registration only runs when the cache is missing.
+    if let Some(creds) = load_credentials(credential_path) {
+        if !creds.device_id.is_empty() {
+            log::info!(
+                "[DoubaoIME] Using cached device registration (device_id={})",
+                creds.device_id
+            );
+            return Ok(creds);
+        }
+    }
+
+    // Registration carries device identifiers, so a redirect off the hardcoded
+    // https origin (or down to plain http) must fail rather than forward them.
+    // The request is also bounded: registration runs before the WS connect-timeout
+    // wrapper, so without its own timeout a stalled endpoint hangs the session
+    // silently and forever.
     let http = reqwest::Client::builder()
+        .redirect(crate::endpoint::validating_redirect_policy())
         .timeout(http_timeout)
         .build()
-        .map_err(|e| AsrError::Connection(format!("build HTTP client: {e}")))?;
-    let existing = load_credentials(credential_path).filter(|c| !c.device_id.is_empty());
-    let mut creds = match existing {
-        Some(creds) => creds,
-        None => {
-            let creds = register_device(&http, register_url).await?;
-            // Persist the identity immediately: if the token fetch below
-            // fails, a retry must reuse this device instead of burning a
-            // fresh identity per attempt.
-            save_credentials(credential_path, &creds)?;
-            creds
-        }
-    };
-
-    if !should_refresh_token(&creds) {
-        log::info!(
-            "[DoubaoIME] Using cached credentials (device_id={}, token_age={}s)",
-            creds.device_id,
-            unix_timestamp_ms().saturating_sub(creds.token_updated_at_ms) / 1000
-        );
-        return Ok(creds);
-    }
-
+        .map_err(|e| AsrError::Connection(format!("http client: {e}")))?;
+    let creds = register_device(&http, register_url).await?;
+    save_credentials(credential_path, &creds)?;
     log::info!(
-        "[DoubaoIME] Refreshing ASR token for device_id={}",
-        creds.device_id
+        "[DoubaoIME] Device registered and cached to {}",
+        credential_path.display()
     );
-
-    match get_asr_token(&http, settings_url, &creds.device_id, &creds.cdid).await {
-        Ok(token) => {
-            creds.token = token;
-            creds.token_updated_at_ms = unix_timestamp_ms();
-            save_credentials(credential_path, &creds)?;
-            log::info!(
-                "[DoubaoIME] Credentials saved to {}",
-                credential_path.display()
-            );
-            Ok(creds)
-        }
-        Err(err) => {
-            if !creds.token.is_empty() {
-                log::warn!("[DoubaoIME] Token refresh failed, falling back to cached token: {err}");
-                Ok(creds)
-            } else {
-                log::error!("[DoubaoIME] Token fetch failed and no cached token available: {err}");
-                Err(err)
-            }
-        }
-    }
+    Ok(creds)
 }
 
 // ─── Opus Encoder ──────────────────────────────────────────────────
@@ -892,31 +845,22 @@ impl AsrProvider for DoubaoImeProvider {
                     .join("doubaoime_credentials.json")
             });
 
-        // Endpoint overrides: config.url replaces the WS endpoint when set
-        // (the factory passes an empty url for doubaoime); register_url /
-        // settings_url mirror the credential_path custom_headers convention.
+        // Endpoint override: register_url mirrors the credential_path
+        // custom_headers convention so tests can point registration at a
+        // local mock server.
         let register_url = config
             .custom_headers
             .get("register_url")
             .filter(|u| !u.is_empty())
             .map(String::as_str)
             .unwrap_or(REGISTER_URL);
-        let settings_url = config
-            .custom_headers
-            .get("settings_url")
-            .filter(|u| !u.is_empty())
-            .map(String::as_str)
-            .unwrap_or(SETTINGS_URL);
 
-        // Ensure we have valid credentials
-        let creds = ensure_credentials(
-            &credential_path,
-            register_url,
-            settings_url,
-            connect_timeout,
-        )
-        .await?;
-        self.token = creds.token.clone();
+        // Ensure we have a registered device (device_id is required server-side).
+        let creds = ensure_credentials(&credential_path, register_url, connect_timeout).await?;
+        // The ASR WebSocket authenticates with a fixed app key baked into the
+        // official IME, not the per-install token that used to come from the
+        // settings endpoint. See ASR_APP_KEY.
+        self.token = ASR_APP_KEY.to_string();
         self.device_id = creds.device_id.clone();
 
         // Initialize Opus encoder
@@ -1148,46 +1092,53 @@ impl AsrProvider for DoubaoImeProvider {
                     return Ok(AsrEvent::Connected); // VAD start, no text yet
                 }
 
-                // Extract text from all results (segments) by concatenating,
-                // and use the LAST result's flags for event type determination.
-                // The results array may contain multiple segments: earlier ones
-                // are already confirmed, the last one is the active segment.
-                let mut text = String::new();
-                let mut is_interim = true;
-                let mut is_vad_finished = false;
-                let mut nonstream_result = false;
-
-                for r in results {
-                    if let Some(t) = r.get("text").and_then(|t| t.as_str()) {
-                        if !t.is_empty() {
-                            text.push_str(t);
-                        }
-                    }
-                    // Track flags from the last result (most recent segment)
-                    is_interim = r
-                        .get("is_interim")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(true);
-                    is_vad_finished = r
-                        .get("is_vad_finished")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    nonstream_result = r
-                        .get("extra")
-                        .and_then(|e| e.get("nonstream_result"))
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                }
+                // The server sends two parallel tracks in `results`:
+                //   - results[0] is the cumulative transcript of the whole
+                //     session, re-punctuated across segment boundaries as
+                //     recognition improves (an utterance-final "。" becomes
+                //     "，" once the next sentence arrives).
+                //   - results[1..] are per-segment streaming entries tagged
+                //     with `extra.seq_id`, which the official IME uses for its
+                //     own incremental display.
+                // Concatenating the whole array therefore duplicates every
+                // utterance ("你好" pasted as "你好，你好" in v1.0.31); only
+                // results[0] carries the transcript we want, and its flags
+                // describe the message.
+                let first = match results.first() {
+                    Some(r) => r,
+                    None => return Ok(AsrEvent::Connected), // empty result
+                };
+                let text = first
+                    .get("text")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let is_interim = first
+                    .get("is_interim")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let is_vad_finished = first
+                    .get("is_vad_finished")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let nonstream_result = first
+                    .get("extra")
+                    .and_then(|e| e.get("nonstream_result"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
 
                 if text.is_empty() {
                     return Ok(AsrEvent::Connected); // empty result
                 }
 
-                // ── Segment-reset detection ──────────────────────────
-                // The API resets text when a new VAD segment begins.
-                // Detect this by checking if the text suddenly became
-                // much shorter than what we had, and isn't a prefix of
-                // the previous text (which would indicate a correction).
+                // ── Segment-reset safety net ─────────────────────────
+                // results[0] has been observed to always carry the full
+                // session transcript, so this should never fire; it is kept
+                // in case the server ever reverts to resetting the text when
+                // a new VAD segment begins (the behavior this heuristic was
+                // originally written for). Detect a reset by the text
+                // suddenly becoming much shorter than what we had while not
+                // being a prefix of it (which would indicate a correction).
                 if !self.last_segment_text.is_empty()
                     && text.len() < self.last_segment_text.len() / 2
                     && !self.last_segment_text.starts_with(&text)
@@ -1212,13 +1163,27 @@ impl AsrProvider for DoubaoImeProvider {
                     format!("{}{}", self.confirmed_text, text)
                 };
 
-                // Non-streaming (third-pass) or definite (second-pass) result
-                if nonstream_result || (!is_interim && is_vad_finished) {
-                    log::info!("[DoubaoIME] Final: {full}");
+                // Session-terminal summary: sent once after input finishes,
+                // with the settled transcript. Only this message becomes
+                // Final. Mid-session three-pass (nonstream) results are NOT
+                // Final even though their text is settled for the audio so
+                // far: the server later re-punctuates across the segment
+                // boundary ("你好。" becomes "你好，" once the next sentence
+                // arrives), which defeats the aggregator's prefix-based final
+                // merge and duplicates the utterance. As Definite they are
+                // replaced wholesale by the next update instead.
+                if !is_interim && is_vad_finished {
+                    log::info!("[DoubaoIME] Final: {} chars", full.chars().count());
+                    log::debug!("[DoubaoIME] Final text: {full}");
+                    // Do NOT bake `full` into confirmed_text here (tried in
+                    // v1.0.22, reverted): `text` is already cumulative, so
+                    // confirmed_text must only grow via the segment-reset
+                    // safety net above — baking finals made every later
+                    // message double the transcript.
                     return Ok(AsrEvent::Final(full));
                 }
 
-                if !is_interim {
+                if nonstream_result || !is_interim {
                     return Ok(AsrEvent::Definite(full));
                 }
 
@@ -1344,8 +1309,8 @@ mod tests {
         dir
     }
 
-    /// Seed a credentials file with a fresh token so ensure_credentials
-    /// makes no HTTP calls at all.
+    /// Seed a credentials file with a device_id so ensure_credentials
+    /// makes no HTTP calls at all (the ASR key is fixed, not per-install).
     fn seed_fresh_credentials(path: &Path) {
         let creds = DeviceCredentials {
             device_id: "7777".into(),
@@ -1353,8 +1318,8 @@ mod tests {
             cdid: "cdid".into(),
             openudid: "openudid".into(),
             clientudid: "clientudid".into(),
-            token: "test-token".into(),
-            token_updated_at_ms: unix_timestamp_ms(),
+            token: String::new(),
+            token_updated_at_ms: 0,
         };
         save_credentials(path, &creds).unwrap();
     }
@@ -1495,10 +1460,6 @@ mod tests {
             "register_url".to_string(),
             format!("http://{addr}/register"),
         );
-        config.custom_headers.insert(
-            "settings_url".to_string(),
-            format!("http://{addr}/settings"),
-        );
 
         let mut provider = DoubaoImeProvider::new();
         let result = timeout(Duration::from_secs(5), provider.connect(&config)).await;
@@ -1514,10 +1475,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn registration_survives_a_failed_token_fetch() {
+    async fn registration_identity_survives_a_failed_connect() {
         // Regression: credentials were only persisted after a successful
-        // token fetch — register-OK + token-fail saved nothing, so every
-        // retry burned a brand-new device identity.
+        // token fetch — register-OK + a later failure saved nothing, so every
+        // retry burned a brand-new device identity. The token fetch is gone
+        // (the ASR key is fixed now), but registration is still the only
+        // identity step, so it must be persisted before anything can fail.
         let register_hits = Arc::new(AtomicUsize::new(0));
         let reg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let reg_addr = reg_listener.local_addr().unwrap();
@@ -1528,39 +1491,22 @@ mod tests {
             register_hits.clone(),
         ));
 
-        let settings_hits = Arc::new(AtomicUsize::new(0));
-        let set_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let set_addr = set_listener.local_addr().unwrap();
-        tokio::spawn(serve_http(
-            set_listener,
-            "HTTP/1.1 500 Internal Server Error",
-            "{}",
-            settings_hits.clone(),
-        ));
-
-        // Credential file does not exist -> first attempt registers.
+        // Credential file does not exist -> first attempt registers, then the
+        // WebSocket connect fails against a port nothing listens on.
         let cred = test_dir().join("creds.json");
         let mut config = test_config("ws://127.0.0.1:1/ws", &cred, 2000);
         config.custom_headers.insert(
             "register_url".to_string(),
             format!("http://{reg_addr}/register"),
         );
-        config.custom_headers.insert(
-            "settings_url".to_string(),
-            format!("http://{set_addr}/settings"),
-        );
 
         let mut provider = DoubaoImeProvider::new();
-        let err = timeout(Duration::from_secs(5), provider.connect(&config))
+        timeout(Duration::from_secs(5), provider.connect(&config))
             .await
             .expect("connect() must not hang")
-            .expect_err("connect() must fail when the token fetch fails");
-        assert!(
-            err.to_string().contains("settings"),
-            "unexpected error: {err}"
-        );
+            .expect_err("connect() must fail when the WebSocket is unreachable");
 
-        // The freshly registered identity must survive the failed token fetch.
+        // The freshly registered identity must survive the failed connect.
         let saved = load_credentials(&cred)
             .expect("credentials must be persisted right after registration");
         assert_eq!(saved.device_id, "111222333");

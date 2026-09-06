@@ -305,7 +305,7 @@ async fn transcribe_pcm(
     asr.close().await.ok();
 
     Ok((
-        aggregator.committed_text(),
+        aggregator.deliverable_text(),
         total_ms,
         finalize_ms,
         connect_ms,

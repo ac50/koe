@@ -5,6 +5,8 @@
 //! from the same config without duplicating per-provider wiring.
 
 use crate::config::{self, Config};
+#[cfg(feature = "wetype-offline")]
+use koe_asr::WeTypeOfflineProvider;
 #[cfg(feature = "apple-speech")]
 use koe_asr::{AppleSpeechConfig, AppleSpeechProvider};
 use koe_asr::{
@@ -26,6 +28,8 @@ pub fn supported_providers() -> Vec<&'static str> {
     providers.push("mlx");
     #[cfg(feature = "sherpa-onnx")]
     providers.push("sherpa-onnx");
+    #[cfg(feature = "wetype-offline")]
+    providers.push("wetype");
     #[cfg(feature = "apple-speech")]
     providers.push("apple-speech");
     providers
@@ -195,6 +199,14 @@ pub fn create_asr_provider(
             (
                 AsrConfig::default(),
                 Box::new(SherpaOnnxProvider::new(sherpa_config)),
+            )
+        }
+        #[cfg(feature = "wetype-offline")]
+        "wetype" => {
+            let model_dir = config::resolve_model_dir(&cfg.asr.wetype.model);
+            (
+                AsrConfig::default(),
+                Box::new(WeTypeOfflineProvider::new(model_dir)),
             )
         }
         #[cfg(feature = "apple-speech")]
