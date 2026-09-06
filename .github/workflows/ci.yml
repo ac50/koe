@@ -28,7 +28,16 @@ jobs:
           key: host-tests
 
       - name: Test Rust workspace
-        run: cargo test --workspace
+        # Every feature except `mlx`. The MLX providers call into the Swift
+        # KoeMLX package, which only Xcode builds and links — a cargo-built
+        # test binary has no definition for `koe_mlx_llm_generate` and friends.
+        # It linked until now purely because ld's -dead_strip happened to drop
+        # the referencing sections; upstream v1.0.32 gave the generate closure
+        # drop glue, which keeps them alive, and the link fails. The MLX code
+        # is still compiled and linked for real by the Koe-MLX app build below.
+        run: >
+          cargo test --workspace --no-default-features
+          --features koe-core/apple-speech,koe-core/sherpa-onnx,koe-core/wetype-offline
 
   test-logic:
     name: Test ObjC logic
