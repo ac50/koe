@@ -88,6 +88,9 @@ typedef NS_ENUM(NSInteger, SPHotkeyState) {
 @property (assign) BOOL carbonCaptureActive;
 @property (nonatomic, assign) EventHandlerRef carbonHotKeyHandler;
 @property (nonatomic, strong) NSMutableArray<NSValue *> *carbonHotKeyRefs;
+// Whether the cancel shortcut's own Carbon registration succeeded. Separate
+// from carbonCaptureActive, which is YES as soon as any registration took.
+@property (nonatomic, assign) BOOL carbonCancelCaptured;
 // Key codes whose keyUp must also be swallowed after a handled keyDown
 // (template number shortcuts and the raw-ASR-accept Return key).
 @property (nonatomic, strong) NSMutableSet<NSNumber *> *suppressedKeyCodes;
@@ -527,10 +530,10 @@ static UInt32 SPCarbonModifiersForEventFlags(NSUInteger flags) {
 }
 
 - (void)registerCarbonHotKeyForKeyCode:(UInt32)keyCode identifier:(UInt32)identifier {
-    [self registerCarbonHotKeyForKeyCode:keyCode modifiers:0 identifier:identifier];
+    (void)[self registerCarbonHotKeyForKeyCode:keyCode modifiers:0 identifier:identifier];
 }
 
-- (void)registerCarbonHotKeyForKeyCode:(UInt32)keyCode
+- (BOOL)registerCarbonHotKeyForKeyCode:(UInt32)keyCode
                              modifiers:(UInt32)modifiers
                             identifier:(UInt32)identifier {
     EventHotKeyID hotKeyID = { SPCarbonHotKeySignature, identifier };
@@ -539,9 +542,10 @@ static UInt32 SPCarbonModifiersForEventFlags(NSUInteger flags) {
                                        GetEventDispatcherTarget(), 0, &ref);
     if (err == noErr && ref) {
         [self.carbonHotKeyRefs addObject:[NSValue valueWithPointer:ref]];
-    } else {
-        NSLog(@"[Koe] RegisterEventHotKey failed for keyCode=%u (err=%d)", keyCode, (int)err);
+        return YES;
     }
+    NSLog(@"[Koe] RegisterEventHotKey failed for keyCode=%u (err=%d)", keyCode, (int)err);
+    return NO;
 }
 
 - (void)unregisterCarbonHotKeys {
@@ -551,6 +555,7 @@ static UInt32 SPCarbonModifiersForEventFlags(NSUInteger flags) {
     }
     [self.carbonHotKeyRefs removeAllObjects];
     self.carbonCaptureActive = NO;
+    self.carbonCancelCaptured = NO;
 }
 
 // (Re)build the Carbon hotkey registrations from the current handler state.
@@ -590,9 +595,10 @@ static UInt32 SPCarbonModifiersForEventFlags(NSUInteger flags) {
         [self registerCarbonHotKeyForKeyCode:76 identifier:SPCarbonHotKeyIDKeypadEnter];
     }
     if (wantsCancel) {
-        [self registerCarbonHotKeyForKeyCode:(UInt32)self.cancelKeyCode
-                                   modifiers:SPCarbonModifiersForEventFlags(self.cancelModifierFlag)
-                                  identifier:SPCarbonHotKeyIDCancel];
+        self.carbonCancelCaptured =
+            [self registerCarbonHotKeyForKeyCode:(UInt32)self.cancelKeyCode
+                                       modifiers:SPCarbonModifiersForEventFlags(self.cancelModifierFlag)
+                                      identifier:SPCarbonHotKeyIDCancel];
     }
     self.carbonCaptureActive = (self.carbonHotKeyRefs.count > 0);
     NSLog(@"[Koe] Carbon key capture %@ (numbers=%d enter=%d cancel=%d registered=%lu)",
@@ -608,9 +614,7 @@ static UInt32 SPCarbonModifiersForEventFlags(NSUInteger flags) {
         if (number >= 1 && number <= limit) return YES;
     }
     if (self.enterKeyHandler && isReturnKeyCode(keyCode)) return YES;
-    if (self.cancelEnabled && self.cancelKeyHandler
-        && self.cancelMatchKind == SPHotkeyMatchKindKeyDown
-        && keyCode == self.cancelKeyCode) return YES;
+    if (self.carbonCancelCaptured && keyCode == self.cancelKeyCode) return YES;
     return NO;
 }
 
@@ -1002,7 +1006,10 @@ static UInt32 SPCarbonModifiersForEventFlags(NSUInteger flags) {
 - (BOOL)handleCancelKeyDownWithKeyCode:(NSInteger)keyCode flags:(NSUInteger)flags {
     // See handleNumberKeyWithKeyCode: while the Carbon capture owns the key,
     // the tap and NSEvent copies of the same press must stay out of the way.
-    if (self.carbonCaptureActive) return NO;
+    // Keyed on this key's own registration, not on carbonCaptureActive: that
+    // can be YES on the strength of the template digits alone, and handing
+    // the key to a capture that never took it would silently disable cancel.
+    if (self.carbonCancelCaptured) return NO;
     if (!self.cancelEnabled || !self.cancelKeyHandler) return NO;
     if (self.cancelMatchKind != SPHotkeyMatchKindKeyDown) return NO;
     if (keyCode != self.cancelKeyCode) return NO;
