@@ -2,11 +2,11 @@
 
 All notable user-facing changes to Koe are documented here.
 
-## 1.0.32 - 2026-08-31
+## 1.0.33 - 2026-10-17
 
 ### This fork
 
-Synced with upstream v1.0.32 on 2026-09-05. Everything below the next heading is
+Synced with upstream v1.0.33 on 2026-11-07. Everything below the next heading is
 upstream's; this build additionally carries:
 
 - **A cancel shortcut, ESC by default.** Press it while a dictation is running to throw the session away without pasting anything. Set `hotkey.cancel_key` to `"esc"` (the default), `"none"` to disable it, a named modifier key, a raw key code, or a combination such as `"command+53"`; a value equal to the trigger key disables cancellation. It is swallowed through the system's hotkey facility for the length of a session — the same mechanism upstream uses for the template digits and the Return accept — so the keyboard listener stays passive for its whole life and the shortcut never sticks around consuming ESC system-wide after a session settles.
@@ -17,6 +17,16 @@ upstream's; this build additionally carries:
 - **Quitting closes the speech-recognition connection.** Shutdown gives the in-flight session a bounded window to finish its close handshake instead of aborting it mid-await, which used to strand the server-side session until it timed out on its own.
 - **A failed Doubao IME connect can no longer strand a server session.** The handshake waits are bounded by the connect timeout, a failed handshake closes the WebSocket, device registration is bounded and its identity is persisted immediately, and a connect error closes the provider instead of raw-dropping the socket.
 - **The status pill reappears after long uptime.** Its window is rebuilt when it is shown from a hidden state, instead of staying invisible while recognition kept working.
+
+### Added
+
+- **LLM servers on your own network can now use plain HTTP, if you opt in.** Koe only accepts `https://` for LLM endpoints (plain `http://` is allowed for `localhost` only), so an HTTP server on your LAN or Tailscale network, such as `http://192.168.1.10:8000/v1`, was rejected. Add `allow_private_http: true` to that profile in `~/.koe/config.yaml` to allow it. The setting only covers private-network addresses (RFC 1918, Tailscale `100.64.0.0/10`, link-local, IPv6 unique-local, `*.local`), never public hosts. Requests to that server, including your API key and transcribed speech, are not encrypted. HTTPS-only stays the default, and the redirect protections are unchanged. When a private HTTP endpoint is rejected, the error message now names the setting. (#119)
+
+### Fixed
+
+- **The live caption now always shows up over full-screen apps.** If you switched Spaces while the caption was still on screen — for example, it was lingering after a paste and you swiped into a full-screen app — macOS could leave it stuck on the previous Space. The next time you dictated, the caption was invisible until you switched windows. Koe now moves the caption (and the template buttons) to the Space you are on before showing it, and again whenever you switch Spaces while it is visible.
+
+## 1.0.32 - 2026-08-31
 
 ### Fixed
 
